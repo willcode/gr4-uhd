@@ -6,10 +6,12 @@
 #pragma once
 
 #include <capture/common/ControlDesc.hpp>
+#include <capture/common/Description.hpp>
+#include <capture/common/Texts.hpp>
 #include <capture/common/Device.hpp>
-#include <capture/common/Env.hpp>
 
 #include <gnuradio-4.0/LifeCycle.hpp>
+#include <gnuradio-4.0/Tag.hpp>
 
 #include <uhd/device.hpp>
 #include <uhd/property_tree.hpp>
@@ -31,6 +33,7 @@
 #include <cstdlib>
 #include <exception>
 #include <format>
+#include <functional>
 #include <iterator>
 #include <limits>
 #include <memory_resource>
@@ -175,6 +178,17 @@ struct DeviceTruth {
     bool hasAgc           = false;
     bool hasDcOffsetCorr  = false;
     bool hasIqBalanceCorr = false;
+    /*| frame: the sensor names the unit lists, as readTruthInto() reads them: the
+            motherboard's, and those of the frontend of the channel read in the record's
+            direction. Both are empty where the device refuses either. gpsdoNamed says whether
+            the EEPROM names a GPSDO, "internal" or "onboard", which an open may not have found.
+        measured: an N210 at an open that found no GPSDO lists mimo_locked and ref_locked.
+        frame: UHD's B2xx driver lists ref_locked on the motherboard, and temp, rssi and
+            lo_locked on the receive frontend, temp and lo_locked on the transmit one.
+    */
+    std::vector<std::string> mboardSensors;
+    std::vector<std::string> frontendSensors;
+    bool                     gpsdoNamed = false;
     /*| frame: the bytes per second UHD states for the link between the radio and the host,
             or zero where UHD states none. One link carries both directions, so both records
             state it. It cuts the top off a fixed-clock radio's ladder at the rate UHD's own
@@ -183,6 +197,20 @@ struct DeviceTruth {
         measured: a B205mini over USB 3 states 500 MB/s and an N210 125 MB/s.
     */
     double linkBytesPerS = 0.0;
+
+    /*| contract: whether the frontend of the channel read lists the sensor: lo_locked, rssi.
+            The sweep reads a channel sensor of every running channel by the first one's list.
+        verified-by: controls.uhd-a-unit-states-the-sensors-it-lists
+    */
+    bool listsChannelSensor(std::string_view id) const { return std::ranges::find(frontendSensors, id) != frontendSensors.end(); }
+
+    /*| contract: whether the unit lists the sensor under either list, the two the sweep reads
+            a reading of that id from.
+    */
+    bool listsSensor(std::string_view id) const { return std::ranges::find(mboardSensors, id) != mboardSensors.end() || listsChannelSensor(id); }
+
+    // Whether the motherboard lists a sensor of a GPSDO, a name that begins with gps_.
+    bool listsGps() const { return std::ranges::any_of(mboardSensors, [](const std::string& n) { return n.starts_with("gps_"); }); }
 
     /*| contract: the fastest rate the radio states for itself: the top of its master-clock
             range, or of its stated rate set where that is higher. Zero where it states neither.
@@ -195,8 +223,11 @@ struct DeviceTruth {
         return top;
     }
 
-    /*| contract: one line naming the unit: the model, the serial, the firmware and FPGA
-            versions where it states them, the frontend of the channel read and its subdevice
+    // The model's name alone: the motherboard's, or the product identifier where it states none.
+    std::string modelName() const { return model.empty() ? product : model; }
+
+    /*| contract: one line naming the unit for a log or a record: the model, the serial, the
+            firmware and FPGA versions where it states them, the frontend of the channel read and its subdevice
             spec where it states either, and the link. The link part states the rate UHD
             gives for it, or says the link rate is unknown and names the ceiling the ladder
             takes instead, the radio's own fastest rate. Empty where nothing was probed.
@@ -231,6 +262,22 @@ struct DeviceTruth {
         return out;
     }
 };
+
+/*| contract: publish(key, value) for each fact of the unit the record holds, each a reading
+        of its own: device_model, the model's name alone; serial, firmware_version, fpga_version
+        and frontend as the device states them, empty where it states none; and link_speed, the
+        bytes per second UHD states for the link, NaN where it states none.
+    verified-by: controls.uhd-describes-the-unit
+*/
+template <typename PublishFn>
+void publishUnitFacts(const DeviceTruth& t, PublishFn&& publish) {
+    publish("device_model", gr::pmt::Value(t.modelName()));
+    publish("serial", gr::pmt::Value(t.serial));
+    publish("firmware_version", gr::pmt::Value(t.fwVersion));
+    publish("fpga_version", gr::pmt::Value(t.fpgaVersion));
+    publish("frontend", gr::pmt::Value(t.frontend));
+    publish("link_speed", gr::pmt::Value(t.linkBytesPerS > 0.0 ? t.linkBytesPerS : description::kNotRead));
+}
 
 /*| frame: what a running block's control surface is computed from: the record of the open
         device, the rate in force, the width the analog filter holds and the LO offset in
@@ -297,33 +344,18 @@ inline ListingEntry listingEntryFor(const ::uhd::device_addr_t& addr) {
     return entry;
 }
 
-// The environment switch that adds use_dpdk=1 to the hint a device listing asks libuhd with.
-inline constexpr const char* kUseDpdkVariable = "CAPTURE_UHD_USE_DPDK";
-
-/*| contract: the hint a device listing asks libuhd with: use_dpdk=1 where the caller asks for
-        DPDK or the switch kUseDpdkVariable is on in the environment, and the empty hint
-        otherwise.
-    why: UHD 4.9.0's search for MPM devices and for an X3xx over Ethernet starts DPDK, and so
-        reaches a radio whose links run through it, only for a hint that carries use_dpdk. No
-        search filters a unit on the key, so the hint that carries it lists every unit the empty
-        hint lists as well.
-    verified-by: controls.uhd-a-listing-asks-for-dpdk-where-asked
+/*| contract: (label, device string) pairs for a caller's device list, one entry per unit even
+        where several transports answer for it. libuhd is asked with the empty hint.
+    why: UHD 4.9.0's search for MPM devices and for an X3xx over Ethernet starts DPDK only for a
+        hint that carries use_dpdk, so a radio reached only through DPDK is not listed. A
+        device string that carries use_dpdk=1 opens such a radio: the open passes every key of
+        device_parameter to libuhd.
 */
-inline ::uhd::device_addr_t listingHint(bool callerAsksForDpdk = false) {
-    ::uhd::device_addr_t hint;
-    if (callerAsksForDpdk || capture::envFlag(kUseDpdkVariable)) {
-        hint["use_dpdk"] = "1";
-    }
-    return hint;
-}
-
-// (label, device string) pairs for a caller's device list, enumerated through libuhd with the
-// hint listingHint composes. One entry per unit, even where several transports answer for it.
-inline std::vector<std::pair<std::string, std::string>> deviceList(bool callerAsksForDpdk = false) {
+inline std::vector<std::pair<std::string, std::string>> deviceList() {
     std::vector<std::pair<std::string, std::string>> out;
     try {
         std::set<std::string> seen;
-        for (const ::uhd::device_addr_t& addr : ::uhd::device::find(listingHint(callerAsksForDpdk))) {
+        for (const ::uhd::device_addr_t& addr : ::uhd::device::find(::uhd::device_addr_t{})) {
             const ListingEntry entry = listingEntryFor(addr);
             if (!entry.unspellableKey.empty()) {
                 std::fprintf(stderr, "[uhd] a USRP whose %s is \"%s\" is left out of the listing: a device string cannot spell a value carrying a comma or an equals sign\n",
@@ -343,12 +375,10 @@ inline std::vector<std::pair<std::string, std::string>> deviceList(bool callerAs
 
 /*| contract: whether a value has to reach the device. A value never written does; a value
         already in force does not.
-    why: the staged settings map is replayed shortly after the stream starts, so every applier
-        runs at least twice with unchanged values, and a second rate or frequency write disturbs
-        a running radio for nothing.
+    why: a hook batch can carry a value already in force, and a second rate or frequency write
+        disturbs a running radio for nothing.
     frame: the cache each applier keeps is per open device and start() empties it, because a
         fresh multi_usrp holds none of the previous device's state.
-    verified-by: controls.uhd-skips-an-unchanged-write
 */
 template <typename T>
 bool writeNeeded(const std::optional<T>& lastWritten, const T& value) {
@@ -388,6 +418,34 @@ inline double boundedLoOffsetHz(double offsetHz, double rateHz) {
     }
     const double edge = rateHz / 2.0;
     return std::clamp(offsetHz, -edge, edge);
+}
+
+/*| contract: a request the coverage does not reach, the LO offset beside the ranges where
+        one is in force: "6100000000 Hz out of range (70 MHz to 6 GHz; LO offset 1000000 Hz)".
+*/
+inline std::string coverageRefusal(double requestHz, std::span<const std::pair<double, double>> ranges, double loOffsetHz) {
+    if (loOffsetHz == 0.0 || !std::isfinite(requestHz)) {
+        return text::hzOutOfRange(requestHz, ranges);
+    }
+    return text::outOfRange(std::format("{:.0f} Hz", requestHz), std::format("{}; LO offset {:.0f} Hz", text::hzRanges(ranges), loOffsetHz));
+}
+
+/*| contract: the frequencies a read unit states, and that the check and the start test the
+        frontend's frequency against: the RF frontend's own ranges UHD reports, which do not
+        move with the rate, or the coverage where the unit states no frontend range.
+    why: the coverage UHD reports is the frontend's widened by the digital converter's reach,
+        which follows the rate, so a refusal in its limits names limits that hold the value
+        refused under an offset.
+    measured: a B205mini states 50 MHz to 6 GHz for its frontend, and a coverage of 49 MHz to
+        6001 MHz at 2 MS/s and 48 MHz to 6002 MHz at 4 MS/s.
+    verified-by: controls.uhd-a-b205mini-states-and-takes-the-range-uhd-reports,
+        sink.uhd-a-b205mini-states-and-takes-the-range-uhd-reports
+*/
+inline std::vector<std::pair<double, double>> statedFrequencyRanges(const DeviceTruth& t, std::span<const std::pair<double, double>> coverage) {
+    if (!t.frontendRanges.empty()) {
+        return t.frontendRanges;
+    }
+    return {coverage.begin(), coverage.end()};
 }
 
 /*| contract: the frequency to hand the tuner for a request, where the coverage the device
@@ -443,7 +501,6 @@ inline std::optional<double> tuneFrequencyFor(double requestHz, double ppm, std:
         them reaches the radio at the next start.
     measured: an N210's default socket buffer absorbs a 300 ms stall at 7.7 MS/s without losing
         a sample; the same stall with recv_buff_size at 2 MB loses them.
-    verified-by: controls.uhd-transport-sizing
 */
 inline std::string withDeviceArgs(std::string kwargs, double masterClockHz, Direction dir, double frameSize, double numFrames, double buffSize) {
     const char* const frameKey  = dir == Direction::Receive ? "recv_frame_size" : "send_frame_size";
@@ -563,33 +620,82 @@ inline double uhdDefaultRecvBuffBytes(std::string_view deviceKind) {
 #endif
 }
 
-/*| role: the depth of the receive transport in use, in frames and in time at a rate.
-    contract: frames is the caller's num_recv_frames, or UHD's default for the kind where
-        uhdDefaultRecvFrames states one, or zero. bufferBytes is the caller's recv_buff_size or
-        UHD's default for the kind, or zero. The times are the depth over the rate: frames of
-        frameSamples each, and the socket buffer's bytes over the wire bytes a sample takes.
+/*| contract: the send frames UHD 4.9 opens a data transport with where the open address states
+        no num_send_frames: the receive count for the same kind, 16 for a B2xx or a B100 and 32
+        for an N2xx, and zero for every other kind.
+    frame: b200_impl.cpp and b100_impl.cpp take 16 for num_send_frames as for num_recv_frames,
+        and usrp2_impl.cpp's DEFAULT_NUM_FRAMES sizes both.
+    verified-by: controls.uhd-the-send-depth-is-stated-in-time
+*/
+inline std::size_t uhdDefaultSendFrames(std::string_view deviceKind) { return uhdDefaultRecvFrames(deviceKind); }
+
+/*| contract: the send socket buffer UHD 4.9 asks for where the open address states no
+        send_buff_size: for an N2xx the 1 MiB of the unit's SRAM, USRP2_SRAM_BYTES in
+        usrp2_impl.cpp, on every platform. Zero for every other kind.
+*/
+inline double uhdDefaultSendBuffBytes(std::string_view deviceKind) { return deviceKind == "USRP2 / N-Series Device" ? 1048576.0 : 0.0; }
+
+/*| role: the depth of a transport in use, receive or send, in frames and in time at a rate.
+    contract: frames is the num_recv_frames or num_send_frames of the open address, or UHD's
+        default for the kind where uhdDefaultRecvFrames or uhdDefaultSendFrames states one, or
+        zero. framesByRule says the block's B2xx rule put the count in the address. bufferBytes
+        is the address's recv_buff_size or send_buff_size or UHD's default for the kind, or
+        zero. channels is the stream's channels where the unit is a B2xx, whose frame carries
+        one channel, and one otherwise. The times are the depth over the rate: frames of
+        frameSamples each shared among the channels, and the socket buffer's bytes over the
+        wire bytes a sample takes. joined says another block opened the unit, so the transport
+        is that block's and the figures here are not of this address. usb says the unit is a
+        B2xx or a B100, whose transport is USB frames and has no socket buffer.
     frame: UHD's default holds 16 x 2040 samples on a B2xx at its default frame size in sc16,
         32640 samples: 0.53 ms at 61.44 MS/s and 16 ms at 2 MS/s.
     verified-by: controls.uhd-the-receive-depth-is-stated-in-time
+    verified-by: controls.uhd-the-send-depth-is-stated-in-time
 */
-struct RecvDepth {
+struct TransportDepth {
     std::size_t frames        = 0UZ;
     bool        framesDefault = false;
+    bool        framesByRule  = false;
     std::size_t frameSamples  = 0UZ;
     double      bufferBytes   = 0.0;
     bool        bufferDefault = false;
     double      rateHz        = 0.0;
     std::size_t wireBytes     = 4UZ;
+    std::size_t channels      = 1UZ;
+    bool        joined        = false;
+    bool        usb           = false;
 
-    double framesSeconds() const { return rateHz > 0.0 ? static_cast<double>(frames * frameSamples) / rateHz : 0.0; }
+    double framesSeconds() const { return rateHz > 0.0 && channels > 0UZ ? static_cast<double>(frames * frameSamples) / (rateHz * static_cast<double>(channels)) : 0.0; }
     double bufferSeconds() const { return rateHz > 0.0 ? bufferBytes / (rateHz * static_cast<double>(wireBytes)) : 0.0; }
+    /*| contract: the samples of one channel the frames hold, zero where the count or the frame
+            is not known. A socket buffer is not counted: a unit with one holds its samples there
+            as well, and the figure is the frames' alone.
+    */
+    std::size_t framesHeldSamples() const { return channels > 0UZ ? frames * frameSamples / channels : 0UZ; }
+
+    // The socket buffer's bytes, zero where none is known or the unit was joined.
+    std::uint64_t socketBufferBytes() const { return joined || bufferBytes <= 0.0 ? 0U : static_cast<std::uint64_t>(std::llround(bufferBytes)); }
+
+    /*| contract: the two readings of the transport. framesReading() is framesHeldSamples()
+            and NaN where it is zero: no stream, a count the block does not know, or a joined
+            unit. bufferReading() is the socket buffer's bytes, and 0 on a USB unit, whose
+            transport has none. It is NaN with no stream, on a joined unit, whose buffer is the
+            first opener's, and on a network unit whose buffer the block does not know.
+        verified-by: controls.uhd-the-socket-buffer-is-nan-where-none-is-known
+    */
+    double framesReading() const { return framesHeldSamples() > 0UZ ? static_cast<double>(framesHeldSamples()) : description::kNotRead; }
+    double bufferReading() const { return frameSamples == 0UZ || joined || (bufferBytes <= 0.0 && !usb) ? description::kNotRead : static_cast<double>(socketBufferBytes()); }
 
     /*| contract: the reading's text: the frames, their samples and the time they hold at the
             rate, then the socket buffer where one is known. Empty where no frame size is known.
+            A joined unit reads as the first opener's transport and states no figure of this
+            address.
     */
     std::string describe() const {
         if (frameSamples == 0UZ) {
             return {};
+        }
+        if (joined) {
+            return "joined: the transport of the block that opened the unit first";
         }
         const std::string at   = rateHz > 0.0 ? std::format(" at {:g} MS/s", rateHz / 1e6) : std::string();
         const auto        time = [](double seconds) { return seconds < 1.0 ? std::format("{:.3g} ms", seconds * 1e3) : std::format("{:.3g} s", seconds); };
@@ -598,7 +704,7 @@ struct RecvDepth {
             out += std::format(", {}{}", time(framesSeconds()), at);
         }
         if (frames > 0UZ) {
-            out += framesDefault ? ", UHD's default" : ", as set";
+            out += framesDefault ? ", UHD's default" : framesByRule ? ", the B2xx rule" : ", as set";
         }
         if (bufferBytes > 0.0) {
             out += std::format("; socket buffer {:.0f} bytes", bufferBytes);
@@ -611,26 +717,251 @@ struct RecvDepth {
     }
 };
 
-// The depth from the two settings as the caller gave them, zero or less leaving each to UHD.
-inline RecvDepth recvDepthFor(double askedFrames, double askedBuffBytes, std::string_view deviceKind, std::size_t frameSamples, double rateHz, std::string_view wireFormat) {
-    RecvDepth out;
+// The depth from the two address keys of the direction as the open used them, zero or less
+// leaving each to UHD.
+inline TransportDepth transportDepthFor(Direction dir, double askedFrames, double askedBuffBytes, std::string_view deviceKind, std::size_t frameSamples, double rateHz, std::string_view wireFormat,
+                                        bool framesByRule = false, std::size_t channels = 1UZ, bool joined = false) {
+    const bool     rx = dir == Direction::Receive;
+    TransportDepth out;
     out.frameSamples = frameSamples;
+    out.joined       = joined;
+    out.usb          = deviceKind == "B-Series Device";
+    out.channels     = out.usb && channels > 0UZ ? channels : 1UZ;
+    out.framesByRule = framesByRule && askedFrames >= 1.0;
     out.rateHz       = rateHz > 0.0 ? rateHz : 0.0;
     out.wireBytes    = wireBytesPerSample(wireFormat);
+    if (joined) {
+        return out; // the first opener's transport: no count, no buffer of this address
+    }
     if (askedFrames >= 1.0 && std::isfinite(askedFrames)) {
         out.frames = static_cast<std::size_t>(askedFrames);
     } else {
-        out.frames        = uhdDefaultRecvFrames(deviceKind);
+        out.frames        = rx ? uhdDefaultRecvFrames(deviceKind) : uhdDefaultSendFrames(deviceKind);
         out.framesDefault = out.frames > 0UZ;
     }
     if (askedBuffBytes >= 1.0 && std::isfinite(askedBuffBytes)) {
         out.bufferBytes = askedBuffBytes;
     } else {
-        out.bufferBytes   = uhdDefaultRecvBuffBytes(deviceKind);
+        out.bufferBytes   = rx ? uhdDefaultRecvBuffBytes(deviceKind) : uhdDefaultSendBuffBytes(deviceKind);
         out.bufferDefault = out.bufferBytes > 0.0;
     }
     return out;
 }
+
+inline TransportDepth recvDepthFor(double askedFrames, double askedBuffBytes, std::string_view deviceKind, std::size_t frameSamples, double rateHz, std::string_view wireFormat,
+                                   bool framesByRule = false, std::size_t channels = 1UZ, bool joined = false) {
+    return transportDepthFor(Direction::Receive, askedFrames, askedBuffBytes, deviceKind, frameSamples, rateHz, wireFormat, framesByRule, channels, joined);
+}
+
+inline TransportDepth sendDepthFor(double askedFrames, double askedBuffBytes, std::string_view deviceKind, std::size_t frameSamples, double rateHz, std::string_view wireFormat,
+                                   bool framesByRule = false, std::size_t channels = 1UZ, bool joined = false) {
+    return transportDepthFor(Direction::Transmit, askedFrames, askedBuffBytes, deviceKind, frameSamples, rateHz, wireFormat, framesByRule, channels, joined);
+}
+
+/*| role: the receive transport the source opens a B2xx with where the caller gives no count: the
+        B2xx rule. A count the caller gives leaves the frame to UHD, and a frame the caller gives
+        gets the count of 20 ms of it.
+    why: UHD's own default is 16 frames of 2040 samples at every rate, 0.74 ms at 44 MS/s. That
+        transport overflows while the receive loop has room on the output edge. The rule states
+        the depth in time, and a frame holds a millisecond of samples where the frame range
+        allows it, so the delay a frame adds stays near a millisecond at low rates.
+    contract: the frames hold kB2xxRecvDepthSeconds of every channel the stream carries, and
+        never fewer samples than UHD's own 16 frames of its default frame in the same wire
+        format, in at most kB2xxFramesMaxBytes of frames, the count rounded down to fit. The
+        largest size binds above about 52 MS/s in sc16: at 61.44 MS/s the frames hold 17 ms.
+    frame: UHD 4.9's b200_impl.cpp takes a recv_frame_size from 40 to 16360 bytes, a multiple
+        of 8 and not a multiple of the USB transfer, 1024 bytes on USB 3 and 512 on USB 2, and
+        coerces any other with a warning. A frame carries a 16 byte header and the samples in
+        the wire format. num_recv_frames has no limit in the code.
+    why: the frames come out of the Linux USB memory pool, usbfs_memory_mb, 16 MiB by default
+        and shared by every device and process. 4 MiB a direction leaves one unit used in both
+        directions at half the pool.
+    trap: a direction at the largest size takes 4 MiB of the pool's 16 MiB, where UHD's own 16
+        frames of 8176 bytes take 131 KB, and the units' control transfers and other processes
+        draw on the same pool. An open the pool cannot hold fails with the open's own error;
+        the block does not retry with UHD's transport.
+    measured: device_bench on a B205mini over USB 3, wide FM, one 60 s run a rate: UHD's default
+        shed at 44, 56 and 61.44 MS/s, and 6 of 12 such runs shed; 20 ms of 4086-sample frames
+        shed nothing at 44, 48, 56 and 61.44 MS/s, nor over 300 s at 61.44; 5 ms shed once at
+        44.
+    verified-by: controls.uhd-the-b2xx-rule-sizes-the-transport-in-time
+*/
+inline constexpr double      kB2xxRecvDepthSeconds       = 0.020;
+inline constexpr double      kB2xxRecvFrameSeconds       = 0.001;
+inline constexpr std::size_t kB2xxRecvFrameMinSamples    = 128UZ;
+inline constexpr std::size_t kB2xxFrameHeaderBytes       = 16UZ;
+inline constexpr std::size_t kB2xxRecvFrameMinBytes      = 40UZ;
+inline constexpr std::size_t kB2xxRecvFrameMaxBytes      = 16360UZ;
+inline constexpr std::size_t kB2xxUhdDefaultFrameBytes   = 8176UZ;
+inline constexpr std::size_t kB2xxUhdDefaultFrames       = 16UZ;
+inline constexpr std::size_t kB2xxUsbTransferBytes       = 512UZ;
+inline constexpr std::size_t kB2xxFramesMaxBytes         = 4UZ << 20;
+
+/*| role: the send transport the sink opens a B2xx with where the caller gives no count: the
+        depth named here in UHD's own frame of 8176 bytes, or in the frame the caller gives.
+    why: the send side fails the way the receive side does. UHD's own 16 frames of 2040
+        samples hold 0.53 ms at 61.44 MS/s; a stall of about a millisecond in UHD's send path
+        then empties the device while the sink's queue stands full. The depth is the receive
+        rule's 20 ms. About 4 ms of frames took no underrun up to 61.44 MS/s; the rest is
+        margin.
+    trap: the frame is not the receive rule's. UHD 4.9's b200_io_impl.cpp sizes the packets of
+        every B2xx transmit stream of a process from the send frame of the first one, a static
+        local, and writes that many bytes into each frame of the transport in force: a later
+        open with a smaller frame overruns its buffers. The receive rule's 2 MS/s frame of 8016
+        bytes after a first stream on UHD's own 8176 corrupted the heap of hw_uhd's
+        two-block case. Every frame this rule asks for is UHD's own, so the rule, a joined
+        unit and a caller's count all meet one frame.
+    frame: b200_impl.cpp passes send_frame_size and num_send_frames to the transport as the
+        address states them, without the receive side's coercion.
+    measured: tx_probe, a stored tone into the sink on a B205mini over USB 3, 60 s a run: UHD's
+        default underran at 48, 56 and 61.44 MS/s, 1 to 3 times a minute, and 3 of 4 runs from
+        48 MS/s up; 64 frames of 4086 samples (about 4 ms) and 320 (21 ms) underran in no run at
+        44, 48, 56 or 61.44 MS/s, and 128 frames of 2040 not at 61.44, where 16 of 4086 did.
+        Frames of 4086 samples would cut the drain's kernel time from 12.3 to 14.0 s a minute
+        to 8.2 to 8.7 s at 61.44 MS/s, which the trap above rules out.
+    verified-by: controls.uhd-the-b2xx-rule-sizes-the-send-transport
+*/
+inline constexpr double kB2xxSendDepthSeconds = kB2xxRecvDepthSeconds;
+
+struct B2xxTransport {
+    std::size_t frames       = 0UZ;
+    std::size_t frameBytes   = 0UZ;
+    std::size_t frameSamples = 0UZ;
+
+    double frameSeconds(double rateHz) const { return rateHz > 0.0 ? static_cast<double>(frameSamples) / rateHz : 0.0; }
+    double depthSeconds(double rateHz, std::size_t channels = 1UZ) const {
+        return rateHz > 0.0 && channels > 0UZ ? static_cast<double>(frames * frameSamples) / (rateHz * static_cast<double>(channels)) : 0.0;
+    }
+};
+
+/*| contract: the transport for rateHz per channel over channels in the wire format named, the
+        frames holding depthSeconds of every channel and never more than kB2xxFramesMaxBytes
+        of frames, header included, the count rounded down to fit, or all zero where the rate
+        is not a positive finite number or no channel is named. A givenFrameBytes above zero is
+        the caller's frame, which the count is sized for: held to 40 to 16360 bytes on
+        receive, and taken as given on send from 40 bytes to 4 MiB; a larger send frame gets
+        one frame of it, more than 4 MiB. Zero asks the rule for the frame as well. The count
+        holds never fewer samples than UHD's own 16 frames of 8176 bytes, and on send never
+        fewer than 16 frames of the frame given, unless the largest size holds fewer: 4 frames
+        of 1 MiB, 1 of 4 MiB.
+    why: the frame's bytes are a multiple of 8 and of no USB transfer size, so UHD opens with
+        the size stated on USB 2 and USB 3 alike.
+    frame: UHD 4.9's b200_impl.cpp coerces a recv_frame_size into 40 to 16360 bytes, and opens
+        a send_frame_size as stated, 16 frames of it where no num_send_frames is stated. The
+        send count is sized from the frame UHD opens: the largest size holds 64 frames of 65536
+        bytes.
+*/
+inline B2xxTransport b2xxTransportFor(double depthSeconds, double rateHz, std::string_view wireFormat, std::size_t channels, double givenFrameBytes, Direction dir = Direction::Receive) {
+    if (!(rateHz > 0.0) || !std::isfinite(rateHz) || channels == 0UZ) {
+        return {};
+    }
+    const bool        rx    = dir == Direction::Receive;
+    const std::size_t wire  = wireBytesPerSample(wireFormat);
+    std::size_t       bytes = 0UZ;
+    if (givenFrameBytes > 0.0 && std::isfinite(givenFrameBytes)) {
+        const std::size_t most = rx ? kB2xxRecvFrameMaxBytes : kB2xxFramesMaxBytes;
+        bytes                  = std::clamp(static_cast<std::size_t>(std::min(givenFrameBytes, static_cast<double>(most))), kB2xxRecvFrameMinBytes, most);
+    } else {
+        const std::size_t maxSamples = (kB2xxRecvFrameMaxBytes - kB2xxFrameHeaderBytes) / wire;
+        const std::size_t samples    = std::clamp(static_cast<std::size_t>(std::min(rateHz * kB2xxRecvFrameSeconds, static_cast<double>(maxSamples))), kB2xxRecvFrameMinSamples, maxSamples);
+        bytes                        = kB2xxFrameHeaderBytes + ((samples * wire) & ~std::size_t{7});
+        if (bytes % kB2xxUsbTransferBytes == 0UZ) {
+            bytes -= 8UZ;
+        }
+    }
+    const std::size_t frameSamples    = (bytes - kB2xxFrameHeaderBytes) / wire;
+    const std::size_t uhdFrameSamples = (kB2xxUhdDefaultFrameBytes - kB2xxFrameHeaderBytes) / wire;
+    const std::size_t uhdOwnSamples   = kB2xxUhdDefaultFrames * (rx ? uhdFrameSamples : std::max(frameSamples, uhdFrameSamples));
+    const double      heldSamples     = std::max(rateHz * static_cast<double>(channels) * depthSeconds, static_cast<double>(uhdOwnSamples));
+    const double      wanted          = std::ceil(heldSamples / static_cast<double>(frameSamples));
+    const std::size_t cap             = kB2xxFramesMaxBytes / bytes;
+    return {wanted >= static_cast<double>(cap) ? cap : static_cast<std::size_t>(wanted), bytes, frameSamples};
+}
+
+inline B2xxTransport b2xxRecvTransportFor(double rateHz, std::string_view wireFormat, std::size_t channels = 1UZ, double givenFrameBytes = 0.0) {
+    return b2xxTransportFor(kB2xxRecvDepthSeconds, rateHz, wireFormat, channels, givenFrameBytes);
+}
+
+inline B2xxTransport b2xxSendTransportFor(double rateHz, std::string_view wireFormat, std::size_t channels = 1UZ, double givenFrameBytes = 0.0) {
+    const bool given = givenFrameBytes > 0.0 && std::isfinite(givenFrameBytes);
+    return b2xxTransportFor(kB2xxSendDepthSeconds, rateHz, wireFormat, channels, given ? givenFrameBytes : static_cast<double>(kB2xxUhdDefaultFrameBytes), Direction::Transmit);
+}
+
+/*| contract: the address to open with, and whether the rule put the count and the frame size in
+        it.
+*/
+struct TransportChoice {
+    std::string kwargs;
+    bool        framesByRule = false;
+    bool        sizeByRule   = false;
+};
+
+/*| contract: the address a stream in the direction named opens with: kwargs, plus that
+        direction's frame count and frame size of its B2xx rule where kwargs spells neither, or
+        the count where it spells a frame size only, and every unit find returns for kwargs is a
+        B2xx (type b200). A count kwargs spells keeps the frame to UHD, and a frame size it
+        spells is the frame the count is sized for. Any other unit, an address no unit answers
+        and one that spells a count keep kwargs, and find is asked only where no count is
+        spelled. The other direction's keys decide nothing. Where the rule adds a key it also
+        adds type=b200 to an address that spells no type. An exception from find goes to the
+        caller. framesByRule and sizeByRule say which transport keys the rule added.
+    why: the unit's kind comes from what the unit answers, never from the text of the address:
+        a string a person typed, an empty one or a serial alone names a B2xx without a type
+        key. UHD opens one of the units find returns, and the address goes to UHD with its
+        transport, so the rule holds only where every one of them is a B2xx. A count the caller
+        sized for UHD's frame of 2040 samples keeps that frame: the rule's frame runs from 128
+        to 4086 samples, so a count sized for one is wrong for the other.
+    why: UHD's make runs its own find of the address, and type=b200 limits that find to the
+        B2xx driver.
+    measured: a B205mini over USB 3, a source at 2 MS/s on serial=30D3AB9, three starts each:
+        the first sample 2.79 to 2.94 s after the start without type=b200 and 1.94 to 2.00 s
+        with it.
+    verified-by: controls.uhd-the-b2xx-rule-goes-where-every-unit-found-is-a-b2xx
+    verified-by: controls.uhd-the-b2xx-rule-sizes-the-send-transport
+*/
+template <typename Find>
+TransportChoice withB2xxTransport(Direction dir, std::string kwargs, double rateHz, std::string_view wireFormat, std::size_t channels, Find&& find) {
+    const bool        rx          = dir == Direction::Receive;
+    TransportChoice   out{.kwargs = kwargs};
+    const std::string givenFrames = kwargsValue(kwargs, rx ? "num_recv_frames" : "num_send_frames");
+    const std::string givenSize   = kwargsValue(kwargs, rx ? "recv_frame_size" : "send_frame_size");
+    if (!givenFrames.empty()) {
+        return out;
+    }
+    const ::uhd::device_addrs_t found = find(kwargs);
+    if (found.empty() || !std::ranges::all_of(found, [](const ::uhd::device_addr_t& a) { return a.has_key("type") && a["type"] == "b200"; })) {
+        return out;
+    }
+    double sizeGiven = 0.0;
+    if (!givenSize.empty()) {
+        char* end = nullptr;
+        sizeGiven = std::strtod(givenSize.c_str(), &end);
+        if (end != givenSize.c_str() + givenSize.size()) {
+            sizeGiven = 0.0;
+        }
+    }
+    const B2xxTransport rule = rx ? b2xxRecvTransportFor(rateHz, wireFormat, channels, sizeGiven) : b2xxSendTransportFor(rateHz, wireFormat, channels, sizeGiven);
+    if (rule.frames == 0UZ) {
+        return out;
+    }
+    out.framesByRule = true;
+    out.sizeByRule   = givenSize.empty();
+    out.kwargs       = withDeviceArgs(std::move(kwargs), 0.0, dir, out.sizeByRule ? static_cast<double>(rule.frameBytes) : 0.0, static_cast<double>(rule.frames), 0.0);
+    if (kwargsValue(out.kwargs, "type").empty()) {
+        out.kwargs += out.kwargs.empty() ? "type=b200" : ",type=b200";
+    }
+    return out;
+}
+
+template <typename Find>
+TransportChoice withB2xxRecvTransport(std::string kwargs, double rateHz, std::string_view wireFormat, std::size_t channels, Find&& find) {
+    return withB2xxTransport(Direction::Receive, std::move(kwargs), rateHz, wireFormat, channels, std::forward<Find>(find));
+}
+
+/*| contract: the units UHD finds for an open address, of every family: the answer the rule reads.
+        An address UHD refuses to parse throws before a unit is asked for.
+*/
+inline ::uhd::device_addrs_t findUnitsFor(const std::string& kwargs) { return ::uhd::device::find(::uhd::device_addr_t(kwargs), ::uhd::device::USRP); }
 
 // One key of an open address as a number, zero where it is absent or not a number.
 inline double addressNumber(const ::uhd::device_addr_t& address, const std::string& key) {
@@ -654,7 +985,6 @@ inline double addressNumber(const ::uhd::device_addr_t& address, const std::stri
         link, and no check of UHD's reads it. UHD's check reads the node as a double, and so
         does this read, which sets that node aside.
     measured: a B205mini over USB 3 states 500000000 and an N210 125000000.
-    verified-by: uhd.property-tree-link-rate
     verified-by: controls.uhd-the-link-ceiling-is-the-rate-uhd-states
 */
 template <typename Usrp>
@@ -717,18 +1047,18 @@ inline constexpr std::size_t kMaxChannels = 2UZ;
 */
 inline std::optional<std::string> channelsRefusal(std::span<const std::uint32_t> channels, bool secondPortConnected, std::string_view secondPort, std::size_t deviceChannels = std::numeric_limits<std::size_t>::max()) {
     if (channels.empty() || channels.size() > kMaxChannels) {
-        return std::format("channels lists {} device channels; a block streams one or two", channels.size());
+        return text::entries("1 or 2", channels.size());
     }
     if (channels.size() == 2UZ && channels[0] == channels[1]) {
-        return std::format("channels lists device channel {} twice", channels[0]);
+        return text::channelTwice(channels[0]);
     }
     for (const std::uint32_t ch : channels) {
         if (ch >= deviceChannels) {
-            return std::format("channels lists device channel {}, and the device offers {} in this direction", ch, deviceChannels);
+            return text::channelAbsent(ch, deviceChannels);
         }
     }
     if (secondPortConnected && channels.size() < 2UZ) {
-        return std::format("{} is connected, and channels lists one device channel", secondPort);
+        return text::channelsForPort(secondPort, true, channels.size());
     }
     return std::nullopt;
 }
@@ -744,6 +1074,274 @@ inline std::vector<std::string> antennaPerChannel(std::span<const std::string> n
         out.push_back(i < names.size() ? names[i] : (names.empty() ? std::string{} : names.front()));
     }
     return out;
+}
+
+/*| contract: the line refusing a connector the unit does not list, under blockTag, naming the
+        ones it lists, and nothing for a connector it lists. A unit that states no list refuses
+        nothing, and the device takes or refuses the name itself.
+    verified-by: controls.uhd-a-value-inside-its-widest-domain-is-taken-or-refused
+    verified-by: sink.uhd-the-check-refuses-what-the-unit-does-not-take
+*/
+inline std::optional<std::string> connectorRefusal(std::span<const std::string> offered, const std::string& wanted) {
+    if (offered.empty() || std::ranges::find(offered, wanted) != offered.end()) {
+        return std::nullopt;
+    }
+    return text::invalid("antenna", wanted, text::join(offered));
+}
+
+/*| contract: why a per-channel list of entries values does not fit a stream of channelCount
+        channels, or nothing. A list holds no entry, which writes nothing, or one entry per
+        listed channel, in the order of the channels setting.
+    verified-by: controls.uhd-a-per-channel-list-holds-one-entry-per-channel
+*/
+inline std::optional<std::string> perChannelRefusal(std::size_t entries, std::size_t channelCount) {
+    if (entries == 0UZ || entries == channelCount) {
+        return std::nullopt;
+    }
+    return text::entries(std::format("0 or {}", channelCount), entries);
+}
+
+/*| contract: the entry of a per-channel list for the channel at place i of the channels
+        setting. The check keeps the list at one entry per channel; a shorter list gives its
+        last entry, so no read leaves the list.
+*/
+inline double entryFor(std::span<const double> values, std::size_t i) { return values[std::min(i, values.size() - 1UZ)]; }
+
+/*| contract: whether each channel's held figure holds the entry asked for it within
+        kReadingToleranceHz, as entryFor reads a list of one or one per channel. An empty
+        request matches nothing.
+*/
+inline bool eachHoldsAsSet(std::span<const double> held, std::span<const double> asked) {
+    if (asked.empty()) {
+        return false;
+    }
+    for (std::size_t i = 0UZ; i < held.size(); ++i) {
+        if (!holdsAsSet(held[i], entryFor(asked, i))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// The same for a list of flags, which std::vector<bool> keeps outside std::span.
+inline bool flagFor(const std::vector<bool>& flags, std::size_t i) { return flags[std::min(i, flags.size() - 1UZ)]; }
+
+/*| contract: the numbers an entry of a per-channel map holds: a list of numbers as it
+        stands, a single number as a list of one, and nothing for any other value.
+*/
+inline std::optional<std::vector<double>> numbersIn(const gr::pmt::Value& v) {
+    if (const auto* list = v.get_if<gr::Tensor<double>>(); list != nullptr) {
+        return std::vector<double>(list->begin(), list->end());
+    }
+    if (const auto* list = v.get_if<gr::Tensor<float>>(); list != nullptr) {
+        return std::vector<double>(list->begin(), list->end());
+    }
+    if (const std::optional<double> n = capture::detail::numberIn(v); n.has_value()) {
+        return std::vector<double>{*n};
+    }
+    return std::nullopt;
+}
+
+/*| contract: the element gains of a per-channel map for the channel at place i: each entry's
+        number for that place, as entryFor gives it. An entry that holds no number, or an
+        empty list, is left out.
+*/
+inline gr::property_map elementGainsAt(const gr::property_map& perChannel, std::size_t i) {
+    gr::property_map at;
+    for (const auto& [element, value] : perChannel) {
+        if (const auto list = numbersIn(value); list.has_value() && !list->empty()) {
+            at.insert_or_assign(element, entryFor(*list, i));
+        }
+    }
+    return at;
+}
+
+/*| contract: the per-channel map of the element gains of each place in order: each element
+        any place names holds the list of the numbers the places give it. A place that
+        names no such element gives the entry of the place before it, or zero.
+*/
+inline gr::property_map elementGainsOf(std::span<const gr::property_map> each) {
+    gr::property_map out;
+    for (std::size_t i = 0UZ; i < each.size(); ++i) {
+        for (const auto& [element, value] : each[i]) {
+            if (!out.contains(element)) {
+                out.insert_or_assign(element, std::vector<double>{});
+            }
+        }
+    }
+    for (auto& [element, value] : out) {
+        std::vector<double> list;
+        for (const gr::property_map& at : each) {
+            const auto it = at.find(element);
+            const std::optional<double> dB = it == at.end() ? std::nullopt : capture::detail::numberIn(it->second);
+            list.push_back(dB.value_or(list.empty() ? 0.0 : list.back()));
+        }
+        value = std::move(list);
+    }
+    return out;
+}
+
+/*| contract: why a per-channel map of element gains does not fit a stream of channelCount
+        channels, or nothing: each entry holds a number, which stands for a list of one, or a
+        list of finite numbers that perChannelRefusal takes.
+    verified-by: controls.uhd-a-per-channel-list-holds-one-entry-per-channel
+*/
+inline std::optional<std::string> elementListsRefusal(const gr::property_map& elements, std::size_t channelCount) {
+    for (const auto& [element, value] : elements) {
+        const std::optional<std::vector<double>> list = numbersIn(value);
+        if (!list.has_value() || std::ranges::any_of(*list, [](double dB) { return !std::isfinite(dB); })) {
+            return std::format("{} {}", std::string_view(element), text::kNotFinite);
+        }
+        if (const auto refusal = perChannelRefusal(list->size(), channelCount); refusal.has_value()) {
+            return std::format("{} {}", std::string_view(element), *refusal);
+        }
+    }
+    return std::nullopt;
+}
+
+/*| role: the gains a device holds on the listed channels after a gain write: the overall
+        gain of each channel, in the order of the channels setting, and the gain of each
+        element a map names, read on the first channel.
+*/
+struct GainsHeld {
+    std::vector<double> overall;
+    gr::property_map    elements;
+};
+
+/*| contract: read the gains the device holds in direction dir: the overall gain of each
+        listed channel, and each entry of elements that names an element of the unit, read
+        on the first channel. An entry naming no element stays as given. Nothing where a read
+        throws, and the caller keeps the values it wrote.
+    why: UHD distributes an overall gain across the elements, and an element write moves
+        the overall gain. On a B2xx, whose chain has one element, an element of 60 dB is an
+        overall gain of 60 dB, and an overall write then moves that element. The two
+        settings state the device only where both are read after either write.
+    verified-by: controls.uhd-both-gain-settings-are-read-after-a-gain-write
+*/
+template <typename Usrp>
+std::optional<GainsHeld> gainsHeldBy(Usrp& usrp, Direction dir, std::span<const std::size_t> channels, const DeviceTruth& t, const gr::property_map& elements) {
+    GainsHeld held;
+    held.elements = elements;
+    try {
+        for (const std::size_t ch : channels) {
+            held.overall.push_back(dir == Direction::Receive ? usrp.get_rx_gain(ch) : usrp.get_tx_gain(ch));
+        }
+        for (auto& [element, value] : held.elements) {
+            const std::string name(element);
+            if (!channels.empty() && std::ranges::any_of(t.gains, [&name](const DeviceTruth::GainElement& g) { return g.name == name; })) {
+                value = dir == Direction::Receive ? usrp.get_rx_gain(name, channels.front()) : usrp.get_tx_gain(name, channels.front());
+            }
+        }
+    } catch (const std::exception&) {
+        return std::nullopt;
+    }
+    return held;
+}
+
+/*| contract: gainsHeldBy for each listed channel in turn, elements a per-channel map: the
+        overall gain of each channel, and each element entry as the list of what each channel
+        holds. Nothing where a read throws.
+    verified-by: controls.uhd-both-gain-settings-are-read-after-a-gain-write
+*/
+template <typename Usrp>
+std::optional<GainsHeld> gainsHeldEach(Usrp& usrp, Direction dir, std::span<const std::size_t> channels, const DeviceTruth& t, const gr::property_map& elements) {
+    GainsHeld                     held;
+    std::vector<gr::property_map> each;
+    for (std::size_t i = 0UZ; i < channels.size(); ++i) {
+        const std::optional<GainsHeld> one = gainsHeldBy(usrp, dir, channels.subspan(i, 1UZ), t, elementGainsAt(elements, i));
+        if (!one.has_value()) {
+            return std::nullopt;
+        }
+        held.overall.push_back(one->overall.front());
+        each.push_back(one->elements);
+    }
+    held.elements = elements.empty() ? gr::property_map{} : elementGainsOf(each);
+    return held;
+}
+
+/*| role: the overall gains a block last wrote and knows to be in force, the first listed
+        channel's and each later channel's, or none.
+*/
+struct GainsWritten {
+    std::optional<double> first;
+    std::vector<double>   others; // each listed channel past the first
+
+    void forget() {
+        first.reset();
+        others.clear();
+    }
+    void hold(std::span<const double> each) {
+        first = each.front();
+        others.assign(each.begin() + 1, each.end());
+    }
+    [[nodiscard]] bool holds(std::span<const double> each) const { return first.has_value() && *first == each.front() && std::ranges::equal(others, each.subspan(1)); }
+    [[nodiscard]] std::vector<double> each() const {
+        std::vector<double> all{first.value_or(0.0)};
+        all.insert(all.end(), others.begin(), others.end());
+        return all;
+    }
+};
+
+/*| contract: write the overall gain of each listed channel in direction dir, each[i] to
+        channels[i], and answer the refusal, or an empty string. each holds an entry per
+        listed channel, at least one. Gains written holds the gains in force: the write is
+        skipped where it holds each, it holds none while the writes run, and it holds each
+        once every channel took its gain.
+    why: a write that throws on a later channel leaves the earlier channels at the new gain,
+        and a record still holding the old gains would skip the write-back of them.
+    verified-by: controls.uhd-a-gain-write-refused-part-way-is-written-back
+*/
+template <typename Usrp>
+std::string writeOverallGains(Usrp& usrp, Direction dir, std::span<const std::size_t> channels, std::span<const double> each, GainsWritten& written) {
+    if (each.empty() || written.holds(each)) {
+        return {};
+    }
+    written.forget();
+    try {
+        for (std::size_t i = 0UZ; i < channels.size(); ++i) {
+            if (dir == Direction::Receive) {
+                usrp.set_rx_gain(each[i], channels[i]); // overall gain, UHD distributes it across the elements
+            } else {
+                usrp.set_tx_gain(each[i], channels[i]);
+            }
+        }
+    } catch (const std::exception& e) {
+        return text::callFailed(dir == Direction::Receive ? "set_rx_gain" : "set_tx_gain", e.what());
+    }
+    written.hold(each);
+    return {};
+}
+
+/*| contract: write each element gain of a bounded map to every listed channel in direction
+        dir, and answer the refusal, or an empty string. An entry that holds no number writes
+        nothing. Each element write leaves gains written holding none.
+    why: an element write moves the overall gain off the one last written. The same overall
+        gain asked after it is therefore written again. On a
+        B2xx the one element is the overall gain: an overall gain of 10 dB, the element at
+        60 dB, then 10 dB again leaves the radio at 60 dB where the last write is skipped.
+    verified-by: controls.uhd-an-element-write-leaves-the-overall-gain-to-be-written
+*/
+template <typename Usrp>
+std::string writeElementGains(Usrp& usrp, Direction dir, std::span<const std::size_t> channels, const gr::property_map& elements, GainsWritten& written) {
+    for (const auto& [element, value] : elements) {
+        const std::optional<double> dB = capture::detail::numberIn(value);
+        if (!dB.has_value()) {
+            continue;
+        }
+        written.forget();
+        try {
+            for (const std::size_t ch : channels) {
+                if (dir == Direction::Receive) {
+                    usrp.set_rx_gain(*dB, std::string(element), ch);
+                } else {
+                    usrp.set_tx_gain(*dB, std::string(element), ch);
+                }
+            }
+        } catch (const std::exception& e) {
+            return text::callFailed(dir == Direction::Receive ? "set_rx_gain" : "set_tx_gain", e.what());
+        }
+    }
+    return {};
 }
 
 /*| contract: the truth the rate decisions read for a stream of the given number of channels:
@@ -910,7 +1508,8 @@ inline std::vector<double> sampleRatesFor(const DeviceTruth& truth, std::string_
         for sc16. The ladder is the picks of sampleRatesFor. A device with a programmable clock
         takes every rate from the slowest clock over the deepest decimation to the fastest
         clock or the link ceiling, and the list is anyInRange over that span. The
-        coverage is the tuner's in force. A truth that states no coverage adds no FREQUENCY.
+        frequencies are the ones statedFrequencyRanges() gives. A truth that states no
+        coverage adds no FREQUENCY.
     verified-by: controls.uhd-states-its-rate-and-frequency-from-the-truth
 */
 inline void appendLadderAndCoverage(std::vector<ControlDesc>& out, const DeviceTruth& truth, double clockInForceHz, std::string_view wireFormat, double defaultRateHz, double defaultFrequencyHz, std::size_t channels = 1UZ) {
@@ -921,7 +1520,7 @@ inline void appendLadderAndCoverage(std::vector<ControlDesc>& out, const DeviceT
         const double top = t.linkBytesPerS > 0.0 ? std::min(t.mclkMaxHz, linkCeilingHz(format, t.linkBytesPerS)) : t.mclkMaxHz;
         span             = std::pair{t.mclkMinHz / static_cast<double>(kMaxDecimation), top};
     }
-    appendRateAndFrequency(out, sampleRatesFor(t, format), defaultRateHz, span, t.freqRanges, defaultFrequencyHz);
+    appendRateAndFrequency(out, sampleRatesFor(t, format), defaultRateHz, span, statedFrequencyRanges(t, t.freqRanges), defaultFrequencyHz, true);
 }
 
 /*| contract: the master clock the ladder is cut from once a device is open: the clock the device
@@ -941,7 +1540,6 @@ inline void appendLadderAndCoverage(std::vector<ControlDesc>& out, const DeviceT
         source opened without it runs on UHD's automatic clock, and a sink opened without it
         beside a source that fixed the clock runs on a fixed one.
     verified-by: sink.uhd-an-address-that-pins-the-clock-fixes-the-ladder
-    verified-by: sink.uhd-the-device-says-whether-its-clock-is-fixed
 */
 inline double clockInForceAtOpen(const ::uhd::device_addr_t& openAddress, const DeviceTruth& truth) {
     if (truth.autoTickRate.has_value()) {
@@ -1053,7 +1651,7 @@ RateWrite writeRateWith(double hz, Write&& write, ReadBack&& readBack, Direction
     why: a rate recorded as written with no rate read back is never asked for again: every later
         replay finds no write owed, and the block runs on with no rate in force, its queue at the
         floor, every play-out bound at the floor's half second and sample_rate on the request.
-    verified-by: sink.uhd-a-rate-nobody-read-back-is-written-again
+    verified-by: sink.uhd-a-rate-read-back-that-fails-states-no-rate
 */
 constexpr bool rateWriteSettled(const RateWrite& written) { return written.landed && written.heldHz > 0.0; }
 
@@ -1272,6 +1870,13 @@ void readOptional(Read&& read) {
     }
 }
 
+// Whether the word a unit's EEPROM holds under gpsdo names a GPSDO.
+inline bool namesGpsdo(std::string_view eepromGpsdo) { return eepromGpsdo == "internal" || eepromGpsdo == "onboard"; }
+
+// The GPSDO the unit's EEPROM names; its body follows the sensor names below.
+template <typename Usrp>
+std::string eepromGpsdo(Usrp& usrp);
+
 /*| contract: read one open device's control surface for one direction into truth, replacing
         it. Every read is optional, and every read but the firmware and FPGA version pair is
         guarded alone: a facility a model lacks leaves its field at the default, and a refused
@@ -1281,11 +1886,13 @@ void readOptional(Read&& read) {
         running block's own record of the device it opened are the same record, and the receive
         record and the transmit record of one unit differ only where the daughterboard states
         the two separately. The receive block adds the three optional frontend facilities, which
-        hang off the receive frontend alone.
+        hang off the receive frontend alone. The sensor names are the two lists the sweep
+        enumerates.
     trap: two reads under one guard lose the second when the first is refused. A filter range
         lost that way reads as a fixed filter and hides the BANDWIDTH control, and a gain
         element lost that way takes every element after it.
-    verified-by: controls.uhd-a-refused-read-costs-its-own-field
+    verified-by: controls.uhd-a-refused-read-costs-its-own-field,
+        controls.uhd-a-unit-states-the-sensors-it-lists
 */
 template <typename Usrp>
 void readTruthInto(Usrp& usrp, DeviceTruth& truth, Direction dir, std::size_t channel = 0UZ) {
@@ -1391,6 +1998,13 @@ void readTruthInto(Usrp& usrp, DeviceTruth& truth, Direction dir, std::size_t ch
     readOptional([&] { truth.clockSource = usrp.get_clock_source(0); });
     readOptional([&] { truth.timeSources = usrp.get_time_sources(0); });
     readOptional([&] { truth.timeSource = usrp.get_time_source(0); });
+    // One guard for the two lists, as sensorNamesOf() enumerates them: a refusal of either leaves the sweep no sensor.
+    readOptional([&] {
+        std::vector<std::string> mboard = usrp.get_mboard_sensor_names(0);
+        truth.frontendSensors           = rx ? usrp.get_rx_sensor_names(channel) : usrp.get_tx_sensor_names(channel);
+        truth.mboardSensors             = std::move(mboard);
+        truth.gpsdoNamed                = namesGpsdo(eepromGpsdo(usrp));
+    });
 }
 
 /*| role: the USRP handles this process has let go of and whose release has not finished.
@@ -1413,7 +2027,6 @@ void readTruthInto(Usrp& usrp, DeviceTruth& truth, Direction dir, std::size_t ch
         after theirs. A join left to it alone would run a release against a library already
         torn down.
     verified-by: sink.uhd-the-release-ends-before-the-library-at-exit
-    verified-by: sink.uhd-a-second-wait-waits-for-the-release-in-flight
 */
 class Releases {
 public:
@@ -1667,28 +2280,30 @@ RunValues runValuesOf(Usrp& usrp, Direction dir, std::size_t channel) {
 }
 
 /*| contract: why a start fails where the device runs a value other than one the block asked
-        for, or an empty string. Each value missed is named with the value asked, the value in
-        force and the likely cause, and a value the device did not read is no conflict. joined
-        is heldElsewhere of the block's handle.
+        for, or an empty string. Each value missed is named with the value asked and the value
+        in force, busy where another block holds the device, and a value the device did not
+        read is no conflict. joined is heldElsewhere of the block's handle.
     frame: a rate is asked for outright. A rate the block snapped to an entry of the clock's
         ladder misses the request and fails the start as well.
     verified-by: controls.uhd-a-start-names-each-value-the-device-does-not-run
 */
-inline std::string runConflict(const RunValues& asked, const RunValues& running, bool joined, Direction dir) {
+inline std::string runConflict(const RunValues& asked, const RunValues& running, bool joined) {
     std::string out;
     const auto  add = [&out](const std::string& line) { out += out.empty() ? line : "; " + line; };
-    const char* holder = "another block in this process holds the device and runs its own";
+    // A value another block runs is busy, one the device alone did not take is not supported.
+    const auto missed = [joined](std::string_view name, std::string_view want, std::string_view have) {
+        return joined ? std::format("{} {}: {}", name, want, text::busy(std::format("another block runs {}", have))) : std::format("{} {} {}", name, want, text::notSupported(std::format("device runs {}", have)));
+    };
     for (const auto& [name, want, have] : {std::tuple{"clock_source", &asked.clockSource, &running.clockSource}, std::tuple{"time_source", &asked.timeSource, &running.timeSource}}) {
         if (!want->empty() && !have->empty() && *want != *have) {
-            add(std::format("{} asked {}, the device runs {}; {}", name, *want, *have, joined ? std::string(holder) + " selection" : std::string("the device did not take the selection")));
+            add(missed(name, *want, *have));
         }
     }
     if (asked.masterClockHz > 0.0 && running.masterClockHz > 0.0 && std::abs(asked.masterClockHz - running.masterClockHz) > kRunValueToleranceHz) {
-        add(std::format("master_clock_rate asked {:.0f} Hz, the device runs {:.0f} Hz; {}", asked.masterClockHz, running.masterClockHz, joined ? std::string(holder) + " clock" : std::string("the device's own limit")));
+        add(missed("master_clock_rate", std::format("{:.0f} Hz", asked.masterClockHz), std::format("{:.0f} Hz", running.masterClockHz)));
     }
     if (asked.rateHz > 0.0 && running.rateHz > 0.0 && std::abs(asked.rateHz - running.rateHz) > kRunValueToleranceHz) {
-        add(std::format("sample_rate asked {:.0f} Hz, the device runs {:.0f} Hz; {}", asked.rateHz, running.rateHz,
-                        joined ? std::format("{} master clock of {:.0f} Hz", holder, running.masterClockHz) : std::format("the device's own limit: no {} of the {:.0f} Hz master clock reaches it", dir == Direction::Receive ? "decimation" : "interpolation", running.masterClockHz)));
+        add(missed("sample_rate", std::format("{:.0f} Hz", asked.rateHz), std::format("{:.0f} Hz at master clock {:.0f} Hz", running.rateHz, running.masterClockHz)));
     }
     return out;
 }
@@ -1766,7 +2381,7 @@ inline std::string autoClockOverflow(double asked, double hz, Direction dir, std
         if ((other.dir == dir && std::ranges::find(channels, other.channel) != channels.end()) || !(other.hz > 0.0) || whole(other.hz) > kLimit) {
             continue;
         }
-        beside += std::format("{}{} rate of {:.0f} Hz", beside.empty() ? "" : " and ", other.dir == Direction::Receive ? "receive" : "transmit", other.hz);
+        beside += std::format("{}{} rate {:.0f} Hz", beside.empty() ? "" : ", ", other.dir == Direction::Receive ? "receive" : "transmit", other.hz);
         if (multiple <= kLimit) {
             multiple = std::lcm(multiple, whole(other.hz));
         }
@@ -1774,8 +2389,8 @@ inline std::string autoClockOverflow(double asked, double hz, Direction dir, std
     if (multiple <= kLimit) {
         return {};
     }
-    const std::string rate = std::abs(hz - asked) > 0.5 ? std::format("sample_rate asked {:.0f} Hz runs as {:.0f} Hz", asked, hz) : std::format("sample_rate asked {:.0f} Hz", asked);
-    return std::format("{} beside the device's {}; their least common multiple passes the 32 bits UHD's automatic master clock computes it in, and UHD would end the process", rate, beside);
+    const std::string rate = std::abs(hz - asked) > 0.5 ? std::format("{:.0f} Hz ({:.0f} Hz in force)", asked, hz) : std::format("{:.0f} Hz", asked);
+    return std::format("sample_rate {} {}", rate, text::notSupported(std::format("{}; common master clock out of range", beside)));
 }
 
 /*| contract: the master clock UHD's B2xx picks for lcmHz, the least common multiple of the
@@ -1849,19 +2464,18 @@ inline std::string autoClockRefusal(double asked, double hz, Direction dir, std:
     std::string beside;
     for (const DspRate& r : set) {
         if (!ownChannel(r) && r.hz > 0.0) {
-            beside += std::format("{}{} rate of {:.0f} Hz", beside.empty() ? "" : " and ", r.dir == Direction::Receive ? "receive" : "transmit", r.hz);
+            beside += std::format("{}{} rate {:.0f} Hz", beside.empty() ? "" : ", ", r.dir == Direction::Receive ? "receive" : "transmit", r.hz);
         }
     }
-    const std::string holder = "another block in this process holds the device and runs its own clock";
-    const auto        moved  = [&](double to) {
-        return std::format("sample_rate asked {:.0f} Hz on {} channel{} beside the device's {} would move UHD's automatic master clock from {:.0f} Hz to {:.0f} Hz; {}", asked, channels.size(), channels.size() == 1UZ ? "" : "s", beside,
-                                   clockHz, to, holder);
+    const auto moved = [&](double to) {
+        return std::format("sample_rate {:.0f} Hz on {} channel{}: {}", asked, channels.size(), channels.size() == 1UZ ? "" : "s",
+                           text::busy(std::format("master clock {:.0f} Hz, needs {:.0f} Hz; {}", clockHz, to, beside)));
     };
     const double written = multiple(true, [dir, channel](const DspRate& r) { return r.dir == dir && r.channel == channel; });
     const double built   = multiple(true, ownChannel);
     for (const std::size_t n : counts) {
         if (const double to = autoClockChoice(written, n, minHz, maxHz); !(to > 0.0)) {
-            return std::format("sample_rate asked {:.0f} Hz beside the device's {} is not met at the {:.0f} Hz master clock in force; {}", asked, beside, clockHz, holder);
+            return std::format("sample_rate {:.0f} Hz: {}", asked, text::busy(std::format("master clock {:.0f} Hz; {}", clockHz, beside)));
         } else if (!close(to)) {
             return moved(to);
         }
@@ -1910,69 +2524,6 @@ inline std::string automaticInForceLine(const RunValues& asked, const RunValues&
     return parts.empty() ? std::string{} : std::format("[{}] the device runs {}", blockTag, parts);
 }
 
-/*| contract: the settings a run holds fixed, copied when the start has finished: the rate, the
-        master clock, the reference and timing selections, the wire format and the channel list.
-    why: each is either a device-wide value or an argument the streamer was built with. A rate
-        or a clock written under a running stream moves the rate and the tune of every block on
-        the device, and no other block is told.
-*/
-template <typename Channels>
-struct HeldForRun {
-    double      sampleRateHz  = 0.0;
-    double      masterClockHz = 0.0;
-    std::string clockSource;
-    std::string timeSource;
-    std::string wireFormat;
-    Channels    channels;
-};
-
-template <typename Block>
-HeldForRun<std::remove_cvref_t<decltype(std::declval<const Block&>().channels.value)>> heldForRun(const Block& block) {
-    return {.sampleRateHz = block.sample_rate.value, .masterClockHz = block.master_clock_rate.value, .clockSource = block.clock_source.value, .timeSource = block.time_source.value, .wireFormat = block.wire_format.value, .channels = block.channels.value};
-}
-
-/*| contract: refuse a write of a setting the run holds fixed. Each such setting in newSettings
-        goes back to the value held, leaves newSettings, and is named on standard error under
-        blockTag. Called from the settings hook while the device is up.
-    verified-by: controls.uhd-a-running-source-refuses-the-settings-it-runs-on
-    verified-by: sink.uhd-a-running-sink-refuses-the-settings-it-runs-on
-*/
-template <typename Block, typename Channels, typename Map>
-void refuseRunningWrites(Block& block, const HeldForRun<Channels>& held, Map& newSettings, std::string_view blockTag) {
-    const auto refuse = [&](std::string_view key, const std::string& kept) {
-        newSettings.erase(std::pmr::string(key));
-        std::fprintf(stderr, "[%s] %s is fixed while the block runs and keeps %s; a write applies while the block is stopped\n", std::string(blockTag).c_str(), std::string(key).c_str(), kept.c_str());
-    };
-    if (newSettings.contains("sample_rate")) {
-        block.sample_rate = held.sampleRateHz;
-        refuse("sample_rate", std::format("{:.0f} Hz", held.sampleRateHz));
-    }
-    if (newSettings.contains("master_clock_rate")) {
-        block.master_clock_rate = held.masterClockHz;
-        refuse("master_clock_rate", std::format("{:.0f} Hz", held.masterClockHz));
-    }
-    if (newSettings.contains("clock_source")) {
-        block.clock_source = held.clockSource;
-        refuse("clock_source", "'" + held.clockSource + "'");
-    }
-    if (newSettings.contains("time_source")) {
-        block.time_source = held.timeSource;
-        refuse("time_source", "'" + held.timeSource + "'");
-    }
-    if (newSettings.contains("wire_format")) {
-        block.wire_format = held.wireFormat;
-        refuse("wire_format", "'" + held.wireFormat + "'");
-    }
-    if (newSettings.contains("channels")) {
-        block.channels = held.channels;
-        std::string list;
-        for (const auto ch : held.channels) {
-            list += list.empty() ? std::to_string(ch) : "," + std::to_string(ch);
-        }
-        refuse("channels", "{" + list + "}");
-    }
-}
-
 /*| contract: put channel 0 of one direction on the frontend a subdevice spec names, "A:B" for
         frontend B in slot A, and answer the failure the device gave, or an empty string. An
         empty spec writes nothing and leaves the device's own. Called with the block's control
@@ -1999,12 +2550,21 @@ std::string applySubdevSpec(Usrp& usrp, Direction dir, const std::string& spec) 
             usrp.set_tx_subdev_spec(parsed, 0);
         }
     } catch (const std::exception& e) {
-        return std::format("uhd set_{}_subdev_spec({}): {}", rx ? "rx" : "tx", spec, e.what());
+        return text::callFailed(std::format("set_{}_subdev_spec {}", rx ? "rx" : "tx", spec), e.what());
     }
     return {};
 }
 
 // ---- the control surface both directions state ---------------------------------------------
+
+// The gain element names a truth record holds, joined with commas, for a refusal.
+inline std::string gainElementNames(const DeviceTruth& t) {
+    std::vector<std::string> names;
+    for (const auto& g : t.gains) {
+        names.push_back(g.name);
+    }
+    return names.empty() ? std::string("none") : text::join(names);
+}
 
 // The gain element names a truth record holds, as one printable list.
 inline std::string gainElementList(const DeviceTruth& t) {
@@ -2023,7 +2583,7 @@ inline std::string gainElementList(const DeviceTruth& t) {
         B2xx, an ADC pair and a PGA0 on an N-series with a WBX — so a name written into a
         caller cannot be right for both, and UHD refuses the one that is wrong rather than
         doing something near it.
-    verified-by: sink.uhd-an-empty-element-name-is-the-overall-gain
+    verified-by: sink.uhd-the-check-refuses-what-the-unit-does-not-take
 */
 inline bool gainElementNamed(const DeviceTruth& t, const std::string& element, std::string_view blockTag) {
     if (element.empty() || std::ranges::any_of(t.gains, [&element](const DeviceTruth::GainElement& g) { return g.name == element; })) {
@@ -2062,7 +2622,9 @@ inline double boundedGainDb(double requestDb, double minDb, double maxDb) {
         range for the empty name, which is the overall gain. A write the bound moved is named
         on standard error under blockTag. A name the truth does not list is left as it stands:
         gainElementNamed refuses it.
-    verified-by: controls.uhd-bounds-every-control-value
+    verified-by: controls.uhd-the-overall-gain-writes-through-its-setting
+    verified-by: controls.uhd-an-element-gain-is-written-through-its-setting
+    verified-by: controls.uhd-a-bounded-gain-is-written-back
 */
 inline double boundedGainFor(const DeviceTruth& t, const std::string& element, double dB, std::string_view blockTag) {
     double lo = t.gainMinDb;
@@ -2082,80 +2644,11 @@ inline double boundedGainFor(const DeviceTruth& t, const std::string& element, d
     return bounded;
 }
 
-/*| contract: the line naming a control value the bound moved, under blockTag, or an empty string
-        where the value reaches the device as the caller gave it. A value that is not a number
-        has words of its own.
-    why: a caller holding a block directly is told of a move as the gain bound tells of one. A
-        MASTER_CLOCK of 100 MHz on a B205mini is written as its last pick, 61.44 MHz, and a
-        BANDWIDTH of 80 MHz as 56 MHz.
-    verified-by: sink.uhd-names-a-control-value-it-moves
+/*| contract: one range control per gain element the truth names, each defaulting to what the
+        element held when the device was read. Each names setting, the block's map of element
+        gains, and the element's own name as its key there.
 */
-inline std::string movedControlLine(std::string_view blockTag, const std::string& id, double asked, double bounded) {
-    if (asked == bounded) {
-        return {};
-    }
-    if (asked != asked) {
-        return std::format("[{}] {} is not a number; {:g} is used", blockTag, id, bounded);
-    }
-    return std::format("[{}] {} {:g} is outside what this radio states; {:g} is used", blockTag, id, asked, bounded);
-}
-
-/*| contract: value bounded to the domain the control id states in surface, or nothing where
-        surface states no such control or value names no entry of an enum's list. A value that
-        is not a number comes back as a gain's floor, the quiet end boundedGainDb takes, and as
-        any other control's default; every other value of a range, a toggle or a list that
-        is anyInRange is brought inside the domain clampToControl gives it.
-    why: a caller holding a block directly bounds nothing, and a value a caller stored under one
-        device or one rate outlives both. The family bounds every control at the device, as
-        ControlDesc states. An index past a device's list names no source and no connector, and
-        clamped it would select the last entry, one the caller never asked for.
-    contract: a value the bound moved is named on standard error under blockTag, where one is
-        given, in the words movedControlLine states.
-    verified-by: controls.uhd-bounds-every-control-value
-    verified-by: sink.uhd-names-a-control-value-it-moves
-*/
-inline std::optional<double> boundedControlValue(std::span<const ControlDesc> surface, const std::string& id, double value, std::string_view blockTag = {}) {
-    const auto desc = std::ranges::find_if(surface, [&id](const ControlDesc& c) { return c.id == id; });
-    if (desc == surface.end()) {
-        return std::nullopt;
-    }
-    if (desc->kind == 3 && value == value && !optionIndexFor(value, desc->options.size()).has_value()) {
-        return std::nullopt;
-    }
-    /*| contract: a list that takes its entries alone, kind 4 without anyInRange, takes a value
-            within a millionth of the unit of one of its entries as that entry. It refuses every
-            other value and names the entries on standard error under blockTag.
-        why: a value stored under one radio is not moved onto an entry of another. A B2xx's
-            30.72 MHz clock replayed onto an X310 would otherwise ask for a clock nobody picked.
-        verified-by: controls.uhd-a-list-takes-its-entries-alone
-    */
-    if (desc->kind == 4 && !desc->anyInRange && value == value && !desc->listValues.empty()) {
-        const auto entry = std::ranges::find_if(desc->listValues, [value](double v) { return std::abs(v - value) <= 1e-6; });
-        if (entry == desc->listValues.end()) {
-            if (!blockTag.empty()) {
-                std::string entries;
-                for (const double v : desc->listValues) {
-                    entries += std::format("{}{:g}", entries.empty() ? "" : ", ", v);
-                }
-                std::fprintf(stderr, "[%s] %s %g is not one of its entries (%s); nothing is written\n", std::string(blockTag).c_str(), id.c_str(), value, entries.c_str());
-            }
-            return std::nullopt;
-        }
-        return *entry;
-    }
-    // A gain's NaN takes its floor, one answer for a gain whichever path writes it.
-    const double bounded = desc->isGain && value != value ? desc->min : clampToControl(*desc, value);
-    if (!blockTag.empty()) {
-        if (const std::string line = movedControlLine(blockTag, id, value, bounded); !line.empty()) {
-            std::fprintf(stderr, "%s\n", line.c_str());
-        }
-    }
-    return bounded;
-}
-
-// One range control per gain element the truth names, each defaulting to what the element
-// held when the device was read. The UHD element name doubles as the caller's config key.
-inline std::vector<ControlDesc> gainElementControls(const DeviceTruth& t) {
+inline std::vector<ControlDesc> gainElementControls(const DeviceTruth& t, std::string_view setting) {
     std::vector<ControlDesc> out;
     for (const auto& g : t.gains) {
         ControlDesc c;
@@ -2168,6 +2661,8 @@ inline std::vector<ControlDesc> gainElementControls(const DeviceTruth& t) {
         c.step     = g.step;
         c.defValue = g.current;
         c.isGain   = true;
+        c.setting  = std::string(setting);
+        c.element  = g.name;
         out.push_back(std::move(c));
     }
     return out;
@@ -2193,7 +2688,8 @@ inline double bandwidthFor(double rateHz, double minHz, double maxHz) { return m
 */
 inline double offsetBandwidthFor(double rateHz, double loOffsetHz, double minHz, double maxHz) { return bandwidthFor(rateHz + 2.0 * std::abs(loOffsetHz), minHz, maxHz); }
 
-/*| contract: the BANDWIDTH control for the analog filter truth states, in MHz, or nothing for
+/*| contract: the BANDWIDTH control for the analog filter truth states, in hertz, the unit of
+        the bandwidth setting it names, or nothing for
         a fixed filter. heldBandwidthHz above zero carries the width the filter holds on a
         running block and becomes the default there; zero leaves the default at the
         rate-derived value the rate applier programs, the only value a caller drawing a surface
@@ -2212,14 +2708,16 @@ inline std::optional<ControlDesc> bandwidthControl(const DeviceTruth& t, const T
     ControlDesc c;
     c.id          = "BANDWIDTH";
     c.label       = "Analog BW";
-    c.unit        = "MHz";
+    c.unit        = "Hz";
     c.kind        = 0;
-    c.min         = t.bwMinHz / 1e6;
-    c.max         = t.bwMaxHz / 1e6;
-    c.step        = 0.1;
+    c.min         = t.bwMinHz;
+    c.max         = t.bwMaxHz;
+    c.step        = 1e5;
     c.isGain      = false;
-    c.defValue    = (heldBandwidthHz > 0.0 ? std::clamp(heldBandwidthHz, t.bwMinHz, t.bwMaxHz) : bandwidthFor(ctx.sampleRate, t.bwMinHz, t.bwMaxHz)) / 1e6;
+    c.defValue    = heldBandwidthHz > 0.0 ? std::clamp(heldBandwidthHz, t.bwMinHz, t.bwMaxHz) : bandwidthFor(ctx.sampleRate, t.bwMinHz, t.bwMaxHz);
     c.rateDerived = true;
+    c.setting     = "bandwidth";
+    c.reading     = kCurrentBandwidthSensor;
     return c;
 }
 
@@ -2464,17 +2962,19 @@ inline std::optional<GpsServo> gpsServoFrom(std::string_view text) {
     return servo;
 }
 
-/*| contract: the readings a parsed gps_servo record adds beside the record itself:
-        gps_servo_state, the state with the health word, good where the health word is zero;
-        gps_phase_offset in ns; and gps_servo_tracking in seconds. None of the three is brief,
-        since the record they come from is not.
+/*| contract: the readings a parsed gps_servo record adds beside the record itself, each one
+        field as a number: gps_servo_state, the state; gps_servo_health, the health word, both
+        good where the health word is zero; gps_phase_offset in ns; and gps_servo_tracking in
+        seconds. None of the four is brief, since the record they come from is not.
     verified-by: controls.uhd-parses-the-gps-servo-record
 */
 inline std::vector<SensorReading> gpsServoReadings(const GpsServo& servo) {
+    const bool healthy = servo.health == 0U;
     return {
-        {.id = "gps_servo_state", .label = "GPS servo state", .value = std::format("{}, health 0x{:x}", servo.state, servo.health), .good = servo.health == 0U, .brief = false},
-        {.id = "gps_phase_offset", .label = "GPS phase offset", .value = std::format("{:.2f} ns", servo.phaseNs), .good = true, .brief = false},
-        {.id = "gps_servo_tracking", .label = "GPS servo tracking", .value = std::format("{} s", servo.trackingS), .good = true, .brief = false},
+        {.id = "gps_servo_state", .label = "GPS servo state", .value = std::format("{}", servo.state), .good = healthy, .brief = false, .number = static_cast<double>(servo.state)},
+        {.id = "gps_servo_health", .label = "GPS servo health", .value = std::format("0x{:x}", servo.health), .good = healthy, .brief = false, .number = static_cast<double>(servo.health)},
+        {.id = "gps_phase_offset", .label = "GPS phase offset", .value = std::format("{:.2f} ns", servo.phaseNs), .good = true, .brief = false, .number = servo.phaseNs, .unit = "ns"},
+        {.id = "gps_servo_tracking", .label = "GPS servo tracking", .value = std::format("{} s", servo.trackingS), .good = true, .brief = false, .number = static_cast<double>(servo.trackingS), .unit = "s"},
     };
 }
 
@@ -2489,8 +2989,15 @@ inline SensorReading toReading(const std::string& id, const ::uhd::sensor_value_
     if (sv.type == ::uhd::sensor_value_t::BOOLEAN) {
         r.value = sv.unit;
         r.good  = sv.to_bool();
+        r.state = r.good;
     } else {
         r.value = sv.unit.empty() ? sv.value : sv.value + " " + sv.unit;
+        r.unit  = sv.unit;
+        if (sv.type == ::uhd::sensor_value_t::INTEGER) {
+            r.number = static_cast<double>(sv.to_int());
+        } else if (sv.type == ::uhd::sensor_value_t::REALNUM) {
+            r.number = sv.to_real();
+        }
     }
     // A free-form string sensor is a multi-field record (NMEA, servo status).
     r.brief = sv.type != ::uhd::sensor_value_t::STRING;
@@ -2552,6 +3059,7 @@ struct SensorNames {
     std::vector<std::string> brief;
     bool                     gpsdoUndetected = false;
     std::size_t              channel         = 0UZ; // the channel the frontend sensors are read on
+    std::vector<std::size_t> others{};              // each running channel past it, whose channel sensors are read too
 };
 
 /*| contract: whether the unit's EEPROM names a GPSDO, "internal" or "onboard", while the open
@@ -2574,8 +3082,7 @@ struct SensorNames {
     verified-by: sink.uhd-names-a-gpsdo-the-open-did-not-find
 */
 inline bool gpsdoUndetected(std::string_view eepromGpsdo, std::span<const std::string> mboardSensors) {
-    const bool fitted = eepromGpsdo == "internal" || eepromGpsdo == "onboard";
-    return fitted && std::ranges::none_of(mboardSensors, [](const std::string& n) { return n.starts_with("gps_"); });
+    return namesGpsdo(eepromGpsdo) && std::ranges::none_of(mboardSensors, [](const std::string& n) { return n.starts_with("gps_"); });
 }
 
 // The GPSDO the unit's EEPROM names, and empty where the device keeps no such field or no tree.
@@ -2648,6 +3155,120 @@ SensorNames sensorNamesOf(Usrp& usrp, Direction dir, std::string_view blockTag, 
     return names;
 }
 
+/*| contract: the sensors a frontend states for each of its channels, which a block reports as
+        a list with one entry per running channel. Every other reading is the whole unit's.
+*/
+inline constexpr std::array<std::string_view, 2> kChannelSensorIds{"lo_locked", "rssi"};
+
+/*| contract: which of kChannelSensorIds the frontend of the unit a start read lists, as
+        DeviceTruth::listsChannelSensor() answers for its record. Both are false while the block
+        holds no unit a start has read, and on a frontend that lists neither.
+*/
+struct ListedChannelSensors {
+    bool loLocked = false;
+    bool rssi     = false;
+};
+
+// The id a channel sensor's reading carries on a running channel past the first.
+inline std::string channelSensorId(std::string_view id, std::size_t channel) { return std::format("{}#{}", id, channel); }
+
+/*| contract: the readings of the whole unit a block reports, each under its own status key.
+        Every other reading of the unit goes into the map of kBoardSensors.
+*/
+inline constexpr std::array<std::string_view, 14> kUnitSensorIds{"ref_locked", "mimo_locked", "gps_locked", "gps_time", "gps_servo", "gps_servo_state", "gps_servo_health", "gps_phase_offset",
+    "gps_servo_tracking", "gps_gpgga", "gps_gprmc", "gpsdo", "time_last_pps", "temp"};
+
+// The readings of kUnitSensorIds a block holds as a lock word of description::lockWords(), and
+// the one it holds as a word of description::presenceWords().
+inline constexpr std::array<std::string_view, 3> kLockSensorIds{"ref_locked", "mimo_locked", "gps_locked"};
+inline constexpr std::string_view                kPresenceSensorId = "gpsdo";
+// The readings of kUnitSensorIds a block holds as text: the records and sentences the device gives.
+inline constexpr std::array<std::string_view, 3> kTextSensorIds{"gps_servo", "gps_gpgga", "gps_gprmc"};
+
+// The status key of the map that holds every reading of no id above, by its id.
+inline constexpr std::string_view kBoardSensors = "board_sensors";
+
+/*| contract: one reading as the value a block publishes: its state where it has one, else its
+        number, else its text.
+*/
+inline gr::pmt::Value readingValue(const SensorReading& r) {
+    if (r.state) {
+        return gr::pmt::Value(*r.state);
+    }
+    if (r.number) {
+        return gr::pmt::Value(*r.number);
+    }
+    return gr::pmt::Value(r.value);
+}
+
+/*| contract: publish(key, value) for each id of kUnitSensorIds under its status key: a lock
+        word (kLockSensorIds), a presence word (kPresenceSensorId), a text (kTextSensorIds) or
+        else a number in the unit its description states. An id with no reading in held, or
+        with a reading that carries no state or no number, goes out as unread, the empty text
+        or NaN. lo_locked goes out as a list of lock words and rssi as a list of numbers in dB,
+        in the order of the running channels given, unread or NaN where a channel holds no
+        reading. rssi goes out for Direction::Receive alone: a transmit channel has none.
+        A channel sensor whose flag in listed is false goes out as the empty list: the
+        frontend lists no such sensor, and the empty list holds no value of a unit read before.
+        Every other reading goes into one map under kBoardSensors by its id, each entry a map
+        of value, the reading's state, number or text as readingValue gives it, and unit, the
+        unit the device states beside a number. Every key goes out at every call, the map
+        empty where held has no other reading: an empty held replaces each reading a block
+        holds from a stream before.
+    verified-by: controls.uhd-states-its-readings-as-status,
+        controls.uhd-a-start-clears-the-readings-of-the-stream-before,
+        controls.uhd-a-frontend-without-rssi-states-and-reads-none,
+        controls.uhd-a-unit-states-the-sensors-it-lists,
+        sink.uhd-a-unit-states-the-sensors-it-lists
+*/
+template <typename PublishFn>
+void publishSensorReadings(std::span<const SensorReading> held, std::span<const std::size_t> channels, Direction dir, ListedChannelSensors listed, PublishFn&& publish) {
+    const auto valueOf = [held](std::string_view id) -> const SensorReading* {
+        const auto it = std::ranges::find(held, id, &SensorReading::id);
+        return it == held.end() ? nullptr : &*it;
+    };
+    const auto in = [](const auto& ids, std::string_view id) { return std::ranges::find(ids, id) != ids.end(); };
+    const double   missing = description::kNotRead;
+    const auto     word    = [](const SensorReading* r, const char* yes, const char* no) {
+        return r == nullptr || !r->state ? std::string(description::kUnread) : std::string(*r->state ? yes : no);
+    };
+    for (const std::string_view id : kUnitSensorIds) {
+        const SensorReading* r = valueOf(id);
+        if (in(kLockSensorIds, id)) {
+            publish(id, gr::pmt::Value(word(r, "locked", "unlocked")));
+        } else if (id == kPresenceSensorId) {
+            publish(id, gr::pmt::Value(word(r, "present", "absent")));
+        } else if (in(kTextSensorIds, id)) {
+            publish(id, gr::pmt::Value(r == nullptr ? std::string{} : r->value));
+        } else {
+            publish(id, gr::pmt::Value(r == nullptr ? missing : r->number.value_or(missing)));
+        }
+    }
+    for (const std::string_view id : kChannelSensorIds) {
+        std::vector<std::string> locks;
+        std::vector<double>      numbers;
+        for (std::size_t i = 0; i < channels.size(); ++i) {
+            const SensorReading* r = valueOf(i == 0UZ ? std::string(id) : channelSensorId(id, channels[i]));
+            locks.push_back(word(r, "locked", "unlocked"));
+            numbers.push_back(r == nullptr ? missing : r->number.value_or(missing));
+        }
+        if (id == "lo_locked") {
+            publish(id, gr::pmt::Value(listed.loLocked ? std::move(locks) : std::vector<std::string>{}));
+        } else if (dir == Direction::Receive) {
+            publish(id, gr::pmt::Value(listed.rssi ? std::move(numbers) : std::vector<double>{}));
+        }
+    }
+    gr::property_map others;
+    for (const SensorReading& r : held) {
+        const std::string_view id   = r.id;
+        const std::string_view base = id.substr(0, id.find('#'));
+        if (!in(kUnitSensorIds, id) && !in(kChannelSensorIds, base)) {
+            others.insert_or_assign(std::pmr::string(r.id), gr::pmt::Value(gr::property_map{{"value", readingValue(r)}, {"unit", r.unit}}));
+        }
+    }
+    publish(kBoardSensors, gr::pmt::Value(std::move(others)));
+}
+
 /*| contract: whether a reading's pass or fail bears on the selection in force: ref_locked on a
         clock source other than internal, mimo_locked where the clock or the time source is
         mimo, and every other reading always. An empty clock source is a radio that states none.
@@ -2672,15 +3293,16 @@ inline bool lockReadingApplies(std::string_view id, std::string_view clockSource
         false, the controls stating the two selections. Brief reads only the ids names.brief
         holds. False, with out emptied, where live() answers false before the sweep is through.
         A lock reading the selection in force does not use is published, marked good and kept
-        off the glance rows, by lockReadingApplies. Where names.gpsdoUndetected holds, a gpsdo
-        reading marked failed says the EEPROM names a GPSDO and the open published no GPS
-        sensor, in both sweeps. Where the sweep read a gps_servo record that parses, the three
-        readings gpsServoReadings states follow.
-    frame: a transmit frontend's sensors carry the tx_ prefix on their ids and TX on their
-        labels, because a receive frontend of the same unit names its own the same way: both
-        state an lo_locked, and they are two synthesizers. The motherboard's carry the ids the
-        unit gives them. A label is operatorLabel's where it names the id, and the unit's own
-        otherwise.
+        off the glance rows, by lockReadingApplies. A gpsdo reading follows in both sweeps:
+        state false, marked failed, where names.gpsdoUndetected holds, the EEPROM naming a
+        GPSDO the open found no GPS sensor of; state true where the open found a motherboard
+        sensor whose name starts with gps_; none otherwise. Where the sweep read a gps_servo
+        record that parses, the four readings gpsServoReadings states follow.
+    frame: every reading carries the id the unit gives it, a transmit frontend's as a receive
+        frontend's, since each block reports its own direction. A reading of a channel sensor,
+        one of kChannelSensorIds, on a running channel past the first carries the id
+        channelSensorId() gives it. A label is operatorLabel's where it names the id, and the
+        unit's own otherwise.
     frame: these are control-plane reads over the same transport the settings appliers use, so
         they are safe beside a running stream.
     verified-by: sink.uhd-reads-the-transmit-sensors
@@ -2695,16 +3317,22 @@ bool readDeviceSensors(std::vector<SensorReading>& out, Usrp& usrp, const Sensor
         std::ranges::copy_if(list, std::back_inserter(cheap), [&names](const std::string& n) { return std::ranges::find(names.brief, n) != names.brief.end(); });
         return cheap;
     };
-    const auto read = [&usrp, dir, channel = names.channel](const std::string& n, bool mboard) {
-        SensorReading r = toReading(n, mboard ? usrp.get_mboard_sensor(n, 0) : frontendSensor(usrp, dir, n, channel));
-        if (!mboard && dir == Direction::Transmit) {
-            r.id    = "tx_" + n;
-            r.label = "TX " + r.label;
-        }
-        return r;
-    };
+    const auto read = [&usrp, dir, channel = names.channel](const std::string& n, bool mboard) { return toReading(n, mboard ? usrp.get_mboard_sensor(n, 0) : frontendSensor(usrp, dir, n, channel)); };
     if (!sweepSensors(out, kept(names.mboard), kept(names.frontend), read, live)) {
         return false;
+    }
+    for (const std::size_t channel : names.others) {
+        for (const std::string& n : kept(names.frontend)) {
+            if (std::ranges::find(kChannelSensorIds, std::string_view(n)) == kChannelSensorIds.end() || !live()) {
+                continue;
+            }
+            try {
+                SensorReading r = toReading(n, frontendSensor(usrp, dir, n, channel));
+                r.id            = channelSensorId(n, channel);
+                out.push_back(std::move(r));
+            } catch (const std::exception&) { // sensor gone or unreadable this tick
+            }
+        }
     }
     if (!live()) {
         out.clear();
@@ -2722,11 +3350,16 @@ bool readDeviceSensors(std::vector<SensorReading>& out, Usrp& usrp, const Sensor
         appendPlain("clock_source", "Clock source", clockSource, false);
         timeSource = usrp.get_time_source(0);
         appendPlain("time_source", "Time source", timeSource, false);
-        appendPlain("time_last_pps", "Device time at last PPS", std::format("{:.6f} s", usrp.get_time_last_pps(0).get_real_secs()), false);
+        const double pps = usrp.get_time_last_pps(0).get_real_secs();
+        appendPlain("time_last_pps", "Device time at last PPS", std::format("{:.6f} s", pps), false);
+        out.back().number = pps;
+        out.back().unit   = "s";
     } catch (const std::exception&) {
     }
     if (names.gpsdoUndetected) {
-        out.push_back({.id = "gpsdo", .label = "GPSDO", .value = "EEPROM names one, no GPS sensor; power-cycle if UHD did not search", .good = false, .brief = true});
+        out.push_back({.id = "gpsdo", .label = "GPSDO", .value = "absent", .good = false, .brief = true, .state = false});
+    } else if (std::ranges::any_of(names.mboard, [](const std::string& n) { return n.starts_with("gps_"); })) {
+        out.push_back({.id = "gpsdo", .label = "GPSDO", .value = "present", .good = true, .brief = false, .state = true});
     }
     if (const auto record = std::ranges::find(out, std::string("gps_servo"), &SensorReading::id); record != out.end()) {
         if (const auto servo = gpsServoFrom(record->value); servo.has_value()) {
@@ -2741,5 +3374,87 @@ bool readDeviceSensors(std::vector<SensorReading>& out, Usrp& usrp, const Sensor
     }
     return true;
 }
+
+/*| contract: the device readings a sweep brought, as a block's sensors status holds them: the
+        value text of each reading by its id.
+    verified-by: controls.uhd-states-its-readings-as-status
+*/
+inline gr::property_map sensorsSetting(std::span<const SensorReading> readings) {
+    gr::property_map map;
+    for (const SensorReading& r : readings) {
+        map.insert_or_assign(std::pmr::string(r.id), r.value);
+    }
+    return map;
+}
+
+/*| role: the sensor readings a running block holds, and the thread of the block's own that
+        sweeps the device for them.
+    contract: request(kind) returns at once and queues a sweep of that kind on the cache's
+        thread; a request for a kind already queued and not begun replaces it. Every sweep merges
+        into one held set by id, so each reading held is the newest any sweep brought, and the
+        merged set goes to the publish call the start gave. fill(kind) runs one sweep on the
+        calling thread, merges and publishes what it read, and answers whether the sweep
+        answered. start() takes the sweep and the publish call and runs the thread. stop() drops
+        a queued sweep, waits for a running one, joins the thread and empties the cache.
+    invariant: one fill runs at a time, so the sweeps merge in the order they ran.
+    why: a whole sweep waits up to a second for a disciplined oscillator's epoch-time sensor,
+        which no thread of the stream can wait for.
+    trap: a whole sweep that kept its rows apart from a brief sweep's would hold lock readings
+        one whole sweep old over newer ones, and a reader comparing successive values would see
+        a lock lost and found again.
+    verified-by: controls.uhd-a-sensor-sweep-merges-into-the-held-set
+*/
+class SensorCache {
+public:
+    using Sweep   = std::function<bool(std::vector<SensorReading>&, SensorSweep)>;
+    using Publish = std::function<void(const std::vector<SensorReading>&)>;
+
+    void start(std::string_view blockName, Sweep sweep, Publish publish) {
+        _worker.stop();
+        _sweep   = std::move(sweep);
+        _publish = std::move(publish);
+        _worker.start("uhdsens", blockName);
+    }
+
+    void stop() {
+        _worker.stop();
+        std::lock_guard sweeping(_sweepMutex);
+        _held.clear();
+    }
+
+    bool fill(SensorSweep kind) {
+        std::lock_guard            sweeping(_sweepMutex);
+        std::vector<SensorReading> out;
+        if (!_sweep || !_sweep(out, kind)) {
+            return false;
+        }
+        for (SensorReading& r : out) {
+            const auto at = std::ranges::find(_held, r.id, &SensorReading::id);
+            if (at == _held.end()) {
+                _held.push_back(std::move(r));
+            } else {
+                *at = std::move(r);
+            }
+        }
+        if (_publish) {
+            _publish(_held);
+        }
+        return true;
+    }
+
+    void request(SensorSweep kind) {
+        _worker.post(kind == SensorSweep::Full ? kWholeKey : kBriefKey, [this, kind] { std::ignore = fill(kind); });
+    }
+
+private:
+    static constexpr int kBriefKey = 0;
+    static constexpr int kWholeKey = 1;
+
+    std::mutex                 _sweepMutex; // one fill at a time, so the sweeps merge in the order they ran
+    std::vector<SensorReading> _held;       // guarded by _sweepMutex
+    Sweep                      _sweep;
+    Publish                    _publish;
+    ControlWorker              _worker;
+};
 
 } // namespace capture::uhd

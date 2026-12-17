@@ -57,11 +57,10 @@ inline std::uint64_t blockStartNs(std::uint64_t drainedNs, std::size_t backlogSa
 }
 
 /*| contract: the minimum interval between timing tags in nanoseconds, from the seconds a
-        caller staged. An interval that is not positive reads as zero, which the decision below
+        caller set. An interval that is not positive reads as zero, which the decision below
         takes as a tag on every block.
-    contract: no driver validates tag_interval. A negative or not-a-number interval reads as
+    contract: a driver may leave its interval unchecked. A negative or not-a-number interval reads as
         zero, and kCeilingSeconds bounds the rest inside the unsigned type.
-    verified-by: publish.tag-interval-outside-the-useful-range
 */
 inline std::uint64_t tagIntervalNs(float seconds) {
     constexpr double kCeilingSeconds = 1.0e6; // eleven days, and 1e15 ns
@@ -120,8 +119,8 @@ void publishOutputTag(Block& blk, TagMap&& tagMap, std::size_t offset) {
         cover.
     frame: a cause is a short phrase in the device library's words, "restart" or "lost packet".
         The count is in samples of one output port.
-    verified-by: publish.a-marker-carries-the-cause-where-one-is-named
-    verified-by: publish.a-marker-carries-the-count-where-one-is-given
+    verified-by: publish.an-owed-marker-goes-out-once-with-every-count, the marker with its
+        cause and its count; no case reads a count held at the largest value.
 */
 template <typename Block>
 void emitOverflowTag(Block& blk, std::string_view cause = {}, std::optional<std::uint64_t> droppedSamples = std::nullopt) {
@@ -168,12 +167,39 @@ void placeOwedOverflowTag(Block& blk) {
     emitOverflowTag(blk, state.gapCause != nullptr ? std::string_view(state.gapCause) : std::string_view{}, state.gapCount);
 }
 
+/*| contract: the rate and the frequency a block streams at. A block that states rateInForce()
+        and frequencyInForce() is read through them; any other block through its sample_rate
+        setting and the first entry of its frequency setting, or no frequency where that setting
+        holds none.
+    why: a source's start() publishes the rate and the tune the device took beside the value a
+        host set, and the settings member keeps the value set. The device's numbers are the ones
+        a frequency axis and a timing correction are built on.
+*/
+template <typename Block>
+double streamRateHz(const Block& blk) {
+    if constexpr (requires { blk.rateInForce(); }) {
+        return blk.rateInForce();
+    } else {
+        return static_cast<double>(blk.settings.sample_rate.value);
+    }
+}
+
+template <typename Block>
+std::optional<double> streamFrequencyHz(const Block& blk) {
+    if constexpr (requires { blk.frequencyInForce(); }) {
+        return blk.frequencyInForce();
+    } else {
+        if (blk.settings.frequency.value.empty()) {
+            return std::nullopt;
+        }
+        return blk.settings.frequency.value.front();
+    }
+}
+
 /*| contract: publish the tags the first sample of a block carries. The first block a stream
-        publishes after its start carries gr:sample_rate, the value of the block's own
-        sample_rate setting, and gr:frequency, the first entry of its frequency setting where
-        that setting holds one. A block carries the periodic timing tag stamped tWallNs where
-        tagDecision says one is due. Every source writes the rate the device runs into its
-        sample_rate setting before it streams, a rate the device snapped included.
+        publishes after its start carries gr:sample_rate, the rate streamRateHz answers, and
+        gr:frequency, the frequency streamFrequencyHz answers where it answers one. A block
+        carries the periodic timing tag stamped tWallNs where tagDecision says one is due.
     contract: tWallNs is a time in nanoseconds or a callable returning one. A callable runs only
         where the block emits timing tags, and a block with no tag due builds no tag map.
     frame: the tags go on the sample at the writer's position, the first sample the next
@@ -181,20 +207,19 @@ void placeOwedOverflowTag(Block& blk) {
         publishes the reservation.
     verified-by: publish.the-first-block-of-a-stream-carries-the-rate-in-force
     verified-by: publish.the-first-block-of-a-stream-carries-the-frequency-in-force
-    verified-by: publish.a-block-with-no-tag-due-reads-no-clock
 */
 template <typename Block, typename WallNs>
 void publishBlockHeadTags(Block& blk, WallNs&& tWallNs) {
     const bool    rateOwed = blk._outputState.rateTagOwed.load(std::memory_order_relaxed) && blk._outputState.rateTagOwed.exchange(false, std::memory_order_acq_rel);
     bool          timing   = false;
     std::uint64_t tagNs    = 0;
-    if (blk.emit_timing_tags) {
+    if (blk.settings.emit_time_tags) {
         if constexpr (std::invocable<WallNs>) {
             tagNs = tWallNs();
         } else {
             tagNs = tWallNs;
         }
-        const auto decision = tagDecision(tagNs, blk._lastTagTimeNs, tagIntervalNs(blk.tag_interval.value));
+        const auto decision = tagDecision(tagNs, blk._lastTagTimeNs, tagIntervalNs(blk.settings.time_tag_interval.value));
         timing              = decision.emit;
         blk._lastTagTimeNs  = decision.lastTagNs;
     }
@@ -203,13 +228,13 @@ void publishBlockHeadTags(Block& blk, WallNs&& tWallNs) {
     }
     auto tagMap = blk.out.makeTagMap();
     if (rateOwed) {
-        gr::tag::put(tagMap, gr::tag::SAMPLE_RATE, blk.sample_rate.value);
-        if (!blk.frequency.value.empty()) {
-            gr::tag::put(tagMap, gr::tag::FREQUENCY, blk.frequency.value.front());
+        gr::tag::put(tagMap, gr::tag::SAMPLE_RATE, streamRateHz(blk));
+        if (const std::optional<double> hz = streamFrequencyHz(blk)) {
+            gr::tag::put(tagMap, gr::tag::FREQUENCY, *hz);
         }
     }
     if (timing) {
-        gr::tag::put(tagMap, gr::tag::TRIGGER_NAME, blk.trigger_name.value);
+        gr::tag::put(tagMap, gr::tag::TRIGGER_NAME, blk.settings.time_tag_name.value);
         gr::tag::put(tagMap, gr::tag::TRIGGER_TIME, tagNs);
         gr::tag::put(tagMap, gr::tag::TRIGGER_OFFSET, 0.f);
     }
@@ -221,7 +246,7 @@ void publishBlockHeadTags(Block& blk, WallNs&& tWallNs) {
         kRoomWaitLimitS. A rate that is not a positive number waits the limit.
     frame: a consume moves the graph's progress counter and ends the wait at once. The bound
         covers a reader whose consume moves no counter this source waits on.
-    invariant: kRoomWaitLimitS bounds how late a stop or a staged setting reaches a source
+    invariant: kRoomWaitLimitS bounds how late a stop or a pending setting reaches a source
         whose edge stays full.
     verified-by: publish.a-full-edge-waits-for-the-reader
 */
@@ -245,7 +270,7 @@ inline constexpr int kRoomPollSteps = 16;
 
 template <typename Block>
 bool awaitProgress(Block& blk, std::size_t seen, std::size_t edgeSamples) {
-    const std::chrono::nanoseconds bound    = roomWaitBound(edgeSamples, static_cast<double>(blk.sample_rate.value));
+    const std::chrono::nanoseconds bound    = roomWaitBound(edgeSamples, streamRateHz(blk));
     const auto                     deadline = std::chrono::steady_clock::now() + bound;
     if constexpr (requires { blk.progress->waitUntil(seen, deadline); }) {
         return blk.progress->waitUntil(seen, deadline);
@@ -265,14 +290,16 @@ bool awaitProgress(Block& blk, std::size_t seen, std::size_t edgeSamples) {
 /*| role: publish one block of samples a source's streaming thread holds into its output edge,
         waiting for room as long as it takes.
     contract: no delivered sample is dropped. On a full edge the call waits through
-        awaitProgress, applies the staged settings, and retries until the block is out or
+        awaitProgress, applies the pending settings, and retries until the block is out or
         keepGoing() answers false. keepGoing is the caller's stop test. tWallNs is read once by
         the caller and stamps the whole block. The first sample of each block carries the owed
         gap marker and the tags publishBlockHeadTags places. The answer is the samples
         published, which falls short of the block only where keepGoing() answered false.
-    invariant: staged settings are applied here, on the streaming thread, and never on the
+    invariant: pending settings are applied here, on the streaming thread, and never on the
         scheduler's. A device source holds this only while its work() override returns without
-        reaching the base class's work path.
+        reaching the base class's work path. The apply marks the thread as the block's own for
+        the hook's run, and the tags the hook forwards go out on this thread, which writes the
+        edge; a set() waiting on a full edge is released within kRoomWaitLimitS.
     trap: a request is capped at the room the writer has now. A reservation is all or nothing.
         A request longer than the edge is therefore never granted.
     invariant: the progress counter moves after the span is released, which is when the edge
@@ -291,7 +318,7 @@ std::size_t holdAndPublish(Block& blk, std::span<const std::complex<float>> samp
             if (writer.available() == 0UZ) {
                 awaitProgress(blk, seen, writer.buffer().size());
             }
-            blk.applyChangedSettings();
+            applyChangedSettingsAndReadings(blk);
             continue;
         }
         std::size_t nCopy = 0UZ;
@@ -309,7 +336,7 @@ std::size_t holdAndPublish(Block& blk, std::span<const std::complex<float>> samp
         } // the edge takes the samples when the span is released
         if (nCopy == 0UZ) {
             awaitProgress(blk, blk.progress->value(), writer.buffer().size());
-            blk.applyChangedSettings();
+            applyChangedSettingsAndReadings(blk);
             continue;
         }
         done += nCopy;

@@ -36,7 +36,7 @@ namespace capture::test {
         off the output waits in one backlog until a call takes it, so await() and errors()
         each see what the other left.
 */
-template <gr::scheduler::ExecutionPolicy policy = gr::scheduler::ExecutionPolicy::singleThreaded>
+template <gr::scheduler::ExecutionPolicy policy = gr::scheduler::ExecutionPolicy::single_threaded>
 class ScheduledGraph {
 public:
     // Connect the reader and hand the graph to the scheduler. The error is the refusal of

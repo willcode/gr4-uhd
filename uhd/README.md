@@ -17,9 +17,9 @@ addr=192.168.10.2
 
 An empty selector opens the first unit libuhd finds.
 
-The device list asks libuhd with an empty hint. Where `CAPTURE_UHD_USE_DPDK`
-is set in the environment to anything but `0`, the hint carries `use_dpdk=1`,
-and a radio reached only through DPDK is listed as well.
+The device list asks libuhd with the empty hint, so a radio reached only
+through DPDK is not listed. A selector that carries `use_dpdk=1` opens such a
+radio: the open passes every key of `device_parameter` to libuhd.
 
 ## Channels
 
@@ -32,10 +32,29 @@ a connected `out2` with one channel listed, and a channel the device does not
 offer. Two channels start together at one device time. Both ports carry the
 same count and the same tags at the same samples.
 
-The rate, the frequency, the gain and the gain mode apply to every listed
-channel alike. `rx_antennae` names one connector per listed channel, in the
-same order, or one connector for all. With two channels the rate list shares
-the link between them, and a B2xx tops out at 30.72 MS/s per channel.
+`frequency`, `gains` and `input` hold one entry per listed channel,
+in the same order, and each entry is written to its channel; the check refuses
+a list of any other length but none, so a host changing `channels` sets the
+three lists in the same call. On a B210 the two chains share one local
+oscillator, so the tune of the second channel can move the first, and
+`frequency` states what each channel reads back. `out2`'s `gr:frequency` is
+the second channel's. The rate, the element gains and the gain mode apply to
+every listed channel alike. With two channels the rate list shares the link
+between them, and a B2xx tops out at 30.72 MS/s per channel.
+
+After any gain write either block assigns both gain settings, the overall
+gains and the element map, from what the device reads back: UHD moves the
+overall gain with an element and the elements with the overall gain. An
+overall gain set after an element write is written even where it equals the
+one set before it, and a gain write a later channel refuses is written back
+on every channel.
+`device_parameter`, `subdev`, the transport sizes, the sink's queue sizes and
+the thread placement change only while the block is stopped. A stop clears
+what the open read of the unit, so a stopped block retargeted at another unit
+is checked by that unit's rules once it opens. The sink refuses a connector the
+unit does not list, as the source does. A source batch carrying a gain, the
+gain mode, a connector, the filter or a correction waits behind a tune in
+flight, about 100 ms on a B205mini, and the receive waits with it.
 
 The sink's `channels` setting lists the device channels it transmits on, `[0]`
 by default. `in` feeds the first and `in2` the second, and `in2` is connected
@@ -44,40 +63,93 @@ burst tag on either input marks the burst on both. The sink refuses a list of
 three channels, a channel listed twice and a channel the device does not
 offer.
 
-## Controls that wait for a start
+## Settings, controls and readings
 
-Four source controls take effect at the next start, and their descriptors
-state `applies_at` `start`. Each reaches an open-time setting of the source:
+Every value a host sets is a setting of the block, written through `set()` or a
+settings message. Each control descriptor names the setting it writes, in the
+setting's own unit, and an enumeration's options carry the words the setting
+takes:
 
-| Control        | Setting             |
-|----------------|---------------------|
-| `WIRE_FORMAT`  | `wire_format`       |
-| `CLOCK_SOURCE` | `clock_source`      |
-| `TIME_SOURCE`  | `time_source`       |
-| `MASTER_CLOCK` | `master_clock_rate` |
+| Control        | Source                  | Sink            | Unit or words   |
+|----------------|-------------------------|-----------------|-----------------|
+| a gain element | `gain_elements`         | `gain_elements` | dB, by name     |
+| `ANTENNA`      | `input`                 | `output`        | connector names |
+| `BANDWIDTH`    | `bandwidth`             | `bandwidth`     | Hz, 0: the rate |
+| `LO_OFFSET`    | `lo_offset`             |                 | Hz              |
+| `DC_CORR`      | `dc_offset_correction`  |                 | on or off       |
+| `IQ_CORR`      | `iq_balance_correction` |                 | on or off       |
+| `DEVICE_TIME`  | `device_time`           |                 | on or off       |
+| `GAIN_MODE`    | `gain_mode`             |                 | on or off       |
+| `WIRE_FORMAT`  | `wire_format`           |                 | `sc16`, `sc8`   |
+| `CLOCK_SOURCE` | `clock_source`          |                 | the unit's      |
+| `TIME_SOURCE`  | `time_source`           |                 | the unit's      |
+| `MASTER_CLOCK` | `master_clock_rate`     |                 | Hz, 0: UHD's    |
 
-A running source takes a write of the value in force and writes nothing, and
-refuses any other value; the automatic `MASTER_CLOCK` entry is the value in
-force where `master_clock_rate` asked for none. A stopped block refuses the
-write. A program changes one of them by writing the setting while the block is
-stopped, or by passing it to a new block: the option's name for the three lists,
-and the clock in hertz for `MASTER_CLOCK`, whose control counts megahertz.
 `sample_rate`, `master_clock_rate`, `clock_source`, `time_source`,
-`wire_format` and `channels` are fixed for a run in both blocks, and a settings
-write of any of them while the block runs is refused. Every other control of the source and
-the sink applies in the running stream. A list control whose entries are
-separate points takes an entry alone; the block refuses any other value and
-names the entries.
+`wire_format` and `channels` change only while the block is stopped, in both
+blocks: the core refuses a write of any of them while the block runs, and the
+next start applies a write made while it is stopped. The descriptors of
+`WIRE_FORMAT`, `CLOCK_SOURCE`, `TIME_SOURCE` and `MASTER_CLOCK` state
+`applies_at` `start`; `SAMPLE_RATE` states `runtime`. Every other setting
+applies in the running stream. A list control whose entries are separate
+points takes an entry alone.
+
+Once an open has read the unit, the check refuses a value the unit does not
+take before any device call: an element or a connector it does not name, a
+width outside the filter range it states or any width on a fixed filter, an
+automatic gain mode on a frontend without one, and a frequency outside the
+coverage at the rate in force under the LO offset. A key the device refuses
+fails at the `set()` that wrote it, and the keys the same call wrote before it
+are written back. The source posts each tune to its control thread and does
+not wait; that thread states the frequency and the LO offset the tuner holds
+in `current_frequency` and `current_lo_offset`, with a refused tune's reason
+where it refused one, while the settings keep the values set. The offset is
+the RF LO's distance from the center that UHD's tune result gives. Each of
+these readings and `current_sample_rate` carries the device's own figure, and
+a tune or rate reason only where that figure lies further than
+`kReadingToleranceHz` (0.5 Hz) from the value set. A value the device substitutes
+is assigned and read back by `get()`: a gain held inside its range, the width
+the filter settled on and, on the sink, the connector `chooseAntenna` picks.
+
+The readings are `Status` values a host reads by `get()`: the source's
+`stream_state`, `dropped_samples`, `dropped_markers`, `overflows`,
+`sequence_errors`, `edge_waits`, `edge_wait_time`, `edge_wait_longest`,
+`overflows_after_wait`, `transport_depth`, `socket_buffer` and
+`current_bandwidth`, and the sink's `stream_state`, `underrun_events`,
+`sequence_errors`, `late_packets`, `burst_acks`, `unsent_at_stop`,
+`queued_samples`, `transport_depth`, `socket_buffer` and `current_bandwidth`.
+Both state the unit's facts, each a reading of its own: `device_model`, the
+motherboard's name, `serial`, `firmware_version`, `fpga_version`, `frontend`
+and `link_speed`. Beside them each block reports the unit's sensors under their
+own keys: the locks as `locked`, `unlocked` or `unread`, `gpsdo` as `present`,
+`absent` or `unread`, `gps_time`, `time_last_pps`, `temp` and the GPS servo's
+fields as numbers, the GPSDO's records as text, and `lo_locked`, with `rssi` on
+the source, as a list with one entry per running channel. After an open the
+description lists a sensor only where the unit lists it, on its motherboard or
+on the frontend of the first running channel: a unit with no GPSDO lists none
+of the GPSDO's readings, and one with no temperature sensor no `temp`. On a
+frontend that lists no `rssi`, or no `lo_locked`, that list is empty. Before
+an open the description lists every sensor a USRP may state. A sensor the unit
+does not state reads `unread`, NaN or an empty text, and so does every sensor,
+with `transport_depth`, `socket_buffer` and `current_bandwidth`, before the
+first start, from the entry of a start until the stream states it and from a
+stop on. `link_speed` reads NaN until an open has read a unit that states it. `lo_locked` and
+`rssi` are empty lists from the entry of a start until the open has read the
+unit, and from a stop on. Every
+other sensor goes into `board_sensors`, each a map of its value and its unit.
+The description states the type of each, and a number's unit and resolution. A thread of the block sweeps the cheap sensors each
+second and every sensor each tenth second. `radio` holds the block's static
+description: the widest values of every USRP before an open, and the unit's
+own once a start has read it, until the stop gives the unit up.
 
 `SAMPLE_RATE` states the rate ladder at the master clock and the wire format in
 force, and takes any rate in its range where the clock is programmable.
 `MASTER_CLOCK` offers the separate clocks a radio states, or on a clock span
 the picks inside it, 5 MHz to 61.44 MHz and the X3xx, N300 or N310 and N320
 clocks, up to 250 MHz.
-`FREQUENCY` states the tuner's coverage. A write of either stages
-`sample_rate` or `frequency`. A source that has not started states the ladder
-of the `wire_format` it holds staged or set, so the sc8 rates appear when sc8
-is staged.
+`FREQUENCY` states the tuner's coverage. A source that has not started states
+the ladder of the `wire_format` it holds set, so the sc8 rates appear when sc8
+is set for the next start.
 
 UHD 4.9 states the clock range of an X3xx, an N3xx or an X4xx as the one
 clock it was opened at. On such a radio `MASTER_CLOCK` offers the clocks UHD
@@ -109,36 +181,43 @@ or a clock in force that the table does not hold for the product, gets no
 `MASTER_CLOCK`.
 
 `ANTENNA` lists the connectors the unit names and appears where the unit
-names more than one. A write of it stages `rx_antennae` on the source and
-`tx_antennae` on the sink. The source's default is the connector in force,
-and the sink's is the connector the open found. Where the unit states a
-list, the source refuses an `rx_antennae` name outside it, names the listed
-ones on standard error and leaves the connector and the setting as they
-are. A unit that states no list takes or refuses the name the source writes.
-
-`GAIN_MODE` appears where the frontend carries an automatic gain control, at
-the `gain_mode` the source holds, and a write of it stages `gain_mode`. The
-source's reading `rx_analog_bandwidth` states the analog filter the device
-settled on in hertz, the fixed filter of a frontend with no `BANDWIDTH`
-control included.
+names more than one. The source's default is the connector in force, and the
+sink's is the connector the open found. `GAIN_MODE` appears where the frontend
+carries an automatic gain control, at the `gain_mode` the source holds.
+`current_bandwidth` states the analog filter the device settled on in hertz,
+the fixed filter of a frontend with no `BANDWIDTH` control included.
 
 ## The transport and the threads
 
 The source passes `recv_frame_size`, `num_recv_frames` and `recv_buff_size`
-to libuhd as the caller gives them, and zero leaves each to libuhd. The sink
-does the same with its `send_` settings. The frames hold `num_recv_frames`
-times the streamer's frame over the rate. UHD 4.9's default on a B2xx is 16
-frames of 2040 samples in sc16:
+to libuhd as the caller gives them, as settings or as device-string keys.
+The sink does the same with its `send_` settings, and opens a B2xx with the
+send side of the rule: the same 20 ms under the same 4 MiB, in UHD's own
+frame of 2040 samples unless `send_frame_size` is given, since UHD sizes every transmit packet of a process from its first transmit
+stream's frame. The frames hold
+`num_recv_frames` times the streamer's frame over the rate. UHD 4.9's
+default on a B2xx is 16 frames of 2040 samples in sc16, 0.53 ms at
+61.44 MS/s. The source opens a B2xx with the B2xx rule when every unit the
+address names is a B2xx and the caller gives no count: 20 ms of frames of a
+millisecond, never less than UHD's own depth and never more than 4 MiB of
+frames, which shortens the depth above about 52 MS/s, and the frame size too
+where the caller gives none. A count the caller gives leaves the frame to
+UHD; a frame size the caller gives is the frame the count is sized for:
 
-| Rate       | Time 16 x 2040 samples hold |
-|------------|-----------------------------|
-| 61.44 MS/s | 0.53 ms                     |
-| 2 MS/s     | 16 ms                       |
+| Rate       | B2xx rule                          | UHD's default |
+|------------|------------------------------------|---------------|
+| 250 kS/s   | 131 frames of 250 samples          | 131 ms        |
+| 2 MS/s     | 20 frames of 2000 samples          | 16 ms         |
+| 44 MS/s    | 216 frames of 4086 samples         | 0.74 ms       |
+| 61.44 MS/s | 256 frames of 4086 samples (17 ms) | 0.53 ms       |
+
+Every other unit keeps libuhd's own sizes where the caller gives none.
 
 An N2xx takes 32 frames and a socket buffer of `recv_buff_size` bytes. UHD
 asks for 50e6 bytes on Linux: 0.5 s at 25 MS/s in sc16. The source's reading
-`rx_transport_depth`, beside `rx_overflows`, states the frames, the socket
-buffer and the time each holds at the rate in force.
+`transport_depth`, beside `overflows`, states the samples of one channel the
+frames hold and `socket_buffer` the socket buffer's bytes; the sink states its
+own the same way.
 
 `thread_priority` and `cpu` place the source's receive thread and the sink's
 transmit thread. A priority above 0 and at most 1 asks for the real-time
@@ -192,3 +271,5 @@ makes the family's block library and adds the cases in `test/`. The cases open
 no device. `CAPTURE_HW_UHD=ON` adds the cases that open a radio, labeled
 `hardware`; `CAPTURE_HW_UHD_ARGS` in the environment selects the unit they
 open.
+The switch also builds `probe_uhd`, which prints what the unit does in one
+mode per run and registers no case.

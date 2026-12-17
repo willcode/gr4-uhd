@@ -35,8 +35,8 @@ std::vector<CompiledFamily> familiesOver(BlockList<Blocks...>) {
 }
 
 template <typename... Blocks>
-std::vector<DeviceListing> devicesOver(BlockList<Blocks...>) {
-    return capture::listDevices<Blocks...>();
+std::vector<DeviceListing> devicesOver(BlockList<Blocks...>, const ListingRequest& request) {
+    return capture::listDevices<Blocks...>(request);
 }
 
 template <typename... Blocks>
@@ -48,7 +48,9 @@ std::expected<std::vector<ControlDesc>, std::string> probeOver(BlockList<Blocks.
 
 std::vector<CompiledFamily> families() { return familiesOver(Selected{}); }
 
-std::vector<DeviceListing> listDevices() { return devicesOver(Selected{}); }
+std::vector<DeviceListing> listDevices(const ListingRequest& request) { return devicesOver(Selected{}, request); }
+
+std::vector<DeviceListing> listDevices() { return listDevices(ListingRequest{}); }
 
 std::expected<std::vector<ControlDesc>, std::string> probeControls(std::string_view family, bool transmit, const TruthContext& ctx) { return probeOver(Selected{}, family, transmit, ctx); }
 

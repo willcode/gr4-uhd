@@ -13,6 +13,7 @@
 #include <cstring>
 #include <memory>
 #include <new>
+#include <span>
 #include <tuple>
 #include <type_traits>
 #include <utility>
@@ -42,7 +43,6 @@ namespace capture {
         is 128 MiB, and that pass ran before the first sample could go out.
     frame: memory from the allocation creates objects of an implicit-lifetime type as they are
         used, and every type with a trivial copy and a trivial destructor is one.
-    verified-by: ring.a-resize-writes-no-element
 */
 template <typename T>
 struct OverwriteAllocator : std::allocator<T> {
@@ -103,7 +103,6 @@ struct SpscRing {
             wrong slots and the ring hands back elements nobody wrote, with no counter moving. A
             capacity of zero makes mask() the largest std::size_t. The name of the parameter is
             not a guard, and every caller computes its own capacity.
-        verified-by: ring.capacity-rounds-up-to-a-power-of-two
     */
     explicit SpscRing(std::size_t capacity) : buf(std::bit_ceil(std::max<std::size_t>(capacity, 1UZ))) {}
 
@@ -228,7 +227,7 @@ std::size_t ringFillBounded(const SpscRing<T>& ring, std::size_t capacity) {
 }
 
 /*| contract: the same reading for a caller that owns the ring's storage and can read its size.
-    verified-by: ring.a-queue-reading-is-bounded-by-the-ring
+    verified-by: ring.a-resize-counts-what-it-discards
 */
 template <typename T>
 std::size_t ringFill(const SpscRing<T>& ring) {
@@ -259,12 +258,14 @@ std::size_t writeWhatFits(SpscRing<T>& ring, const T* src, std::size_t n) {
     return take;
 }
 
-/*| contract: the same as writeWhatFits, each element passing through fn on its way in, so the
-        copy and the transform are one pass over the samples.
+/*| contract: the same as writeWhatFits, with run called on each stretch of storage the write
+        covers, at most two in ring order, as run(from, to) over a std::span<const T> of the
+        source and a std::span<T> of the storage of one length, so a transform over a whole
+        stretch and the copy are one pass over the samples.
     verified-by: ring.a-write-passes-each-element-through-the-transform
 */
-template <typename T, typename Fn>
-std::size_t writeWhatFitsWith(SpscRing<T>& ring, const T* src, std::size_t n, Fn&& fn) {
+template <typename T, typename Run>
+std::size_t writeWhatFitsInRuns(SpscRing<T>& ring, const T* src, std::size_t n, Run&& run) {
     const std::size_t take = std::min(n, ringRoom(ring));
     if (take == 0UZ) {
         return 0UZ;
@@ -272,15 +273,16 @@ std::size_t writeWhatFitsWith(SpscRing<T>& ring, const T* src, std::size_t n, Fn
     const std::size_t h     = ring.head.load(std::memory_order_relaxed);
     const std::size_t pos   = h & ring.mask();
     const std::size_t first = std::min(take, ring.buf.size() - pos);
-    std::transform(src, src + first, ring.buf.data() + pos, fn);
-    std::transform(src + first, src + take, ring.buf.data(), fn);
+    run(std::span<const T>(src, first), std::span<T>(ring.buf.data() + pos, first));
+    if (take > first) {
+        run(std::span<const T>(src + first, take - first), std::span<T>(ring.buf.data(), take - first));
+    }
     ring.head.store(h + take, std::memory_order_release);
     return take;
 }
 
 /*| contract: the storage size a ring takes for a capacity: the power of two at or above it,
         and one for zero.
-    verified-by: ring.capacity-rounds-up-to-a-power-of-two
 */
 inline std::size_t ringCapacityFor(std::size_t capacity) { return std::bit_ceil(std::max<std::size_t>(capacity, 1UZ)); }
 
@@ -299,8 +301,7 @@ inline std::size_t ringCapacityFor(std::size_t capacity) { return std::bit_ceil(
         assign is a request the library may refuse.
     invariant: the caller holds the ring alone. Neither the producer nor the consumer may be
         running, since this replaces the storage both of them index.
-    verified-by: ring.a-resize-down-gives-the-storage-back
-    verified-by: ring.a-resize-keeps-storage-that-fits
+    verified-by: ring.a-resize-counts-what-it-discards
 */
 template <typename T>
 void resizeRing(SpscRing<T>& ring, std::size_t capacity, RingStorage<T>& spare) {

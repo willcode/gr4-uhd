@@ -11,10 +11,12 @@
 #endif
 
 #include <capture/common/Device.hpp>
+#include <capture/common/OnReturn.hpp>
 #include <capture/common/Sink.hpp>
 #include <capture/common/ControlDesc.hpp>
 #include <capture/common/Properties.hpp>
 #include <capture/uhd/Device.hpp>
+#include <capture/uhd/Radio.hpp>
 
 #include <uhd/device.hpp>
 #include <uhd/exception.hpp>
@@ -54,15 +56,21 @@ namespace capture::uhd {
         work call stages samples in a queue, and the block's drain thread hands them to the
         streamer at the rate. The Description states the burst tags.
     contract: the settings carry the source's names, with tx_ where a transmitter has the
-        thing. frequency, frequency_correction, lo_offset, tx_gains and tx_antennae reach the
-        device live.
-        The settings the source holds fixed while it runs are fixed here as well. subdev, the
-        transport sizes, the queue sizes and the thread placement are read by start() alone.
+        thing, and a host writes them through set() or a settings message. frequency,
+        frequency_correction, lo_offset, gains, gain_elements, output and bandwidth
+        reach the device live, from the settings hook on the work call's worker. The keys the
+        source holds fixed while it runs carry gr::StoppedOnly here as well, and so do the
+        queue sizes; start() alone reads them. frequency, gains, output, lo_offset and
+        bandwidth hold no entry or one entry per listed channel, each written to its channel,
+        and each element of gain_elements holds such a list; on a read B200, B210, B200mini, B205mini or
+        B206mini bandwidth holds one entry, which every channel takes. After any gain
+        write the hook assigns gains and gain_elements from what the device holds. The
+        readings are members of Status, published and never assigned.
     contract: a second thread reads the device's asynchronous channel and counts what it
         reports: underrunEvents(), sequenceErrors(), latePackets() and burstAcks().
         unsentAtStopSamples() counts what the last stop could not get out.
-    contract: a control call that fails is a line on standard error and the stream goes on; a
-        start failure ends the run. frequency_correction scales the tune through
+    contract: a key the device refuses fails at the set() that wrote it and the stream goes
+        on; a start failure ends the run. frequency_correction scales the tune through
         capture::correctedTuneHz, and a positive setting says the reference runs fast.
     trap: a drain that has ended ends the block with an error.
     invariant: the asynchronous thread is started after the streamer and joined before it goes.
@@ -79,8 +87,8 @@ fc32 host samples over the sc16 or sc8 wire format, clipped to full scale 1.0 be
 reach the wire. The setting names are the USRP source's, with the tx_ prefix where a
 transmitter carries the thing, so one caller drives both directions identically. in feeds the
 first device channel the channels setting lists, and in2 the second where it lists two; in2 is
-connected exactly when two channels are listed. The device list asks libuhd with use_dpdk=1
-where CAPTURE_UHD_USE_DPDK is set in the environment.
+connected exactly when two channels are listed. The device list asks libuhd with the empty
+hint; a radio reached only through DPDK is not listed.
 
 Three tags on the input mark transmit bursts. A send ends at a sample tagged gr:tx_eob = true
 and carries end_of_burst. The first send after an end carries start_of_burst, and gr:tx_sob asks
@@ -108,65 +116,146 @@ channels one send carries both, so a burst tag on either input marks the burst o
     static constexpr auto attributes = gr::block::describe(1U, gr::block::labels::family(kDevice, "USRP radios driven through libuhd."),
         gr::block::labels::role::sink, gr::block::labels::holds::device, gr::block::labels::emits::rf, gr::block::labels::ingests::time);
 #endif
-    gr::Annotated<std::string, "device", gr::Visible, gr::Doc<"device family; 'uhd'">>                                device = std::string(kDevice);
-    gr::Annotated<std::string, "device_parameter", gr::Visible, gr::Doc<"UHD addr kwargs; serial=<s>,type=b200">>     device_parameter;
-    gr::Annotated<double, "sample_rate", gr::Unit<"Hz">, gr::Visible, gr::Doc<"transmit sample rate">>                sample_rate = kDefaultRateHz;
-    gr::Annotated<std::vector<double>, "frequency", gr::Unit<"Hz">, gr::Visible, gr::Doc<"center frequency">>         frequency = std::vector<double>{kDefaultFrequencyHz};
-    gr::Annotated<std::vector<double>, "tx_gains", gr::Unit<"dB">, gr::Visible, gr::Doc<"overall transmit gain">>     tx_gains  = std::vector<double>{0.0};
-    gr::Annotated<double, "frequency_correction", gr::Unit<"ppm">, gr::Doc<"reference error in parts per million">>   frequency_correction = 0.0;
-    /*| contract: the distance of the RF frontend from the center. The digital converter
-            moves the band back onto the center, and the LO leakage leaves the device that far
-            off it. A positive offset puts the frontend above the center. Zero lets UHD place
-            the frontend. Each tune bounds the offset to half the rate in force either side.
-            The analog filter the start sets from the rate widens by twice the offset in force.
-            A change retunes the running stream. A start whose tune the coverage refuses fails.
-            A later tune the coverage refuses keeps the earlier offset in force, and the
-            setting keeps the request.
-        verified-by: sink.uhd-tunes-with-the-lo-offset
-        verified-by: uhd.tx-lo-offset-setting-moves-the-transmit-frontend
-    */
-    gr::Annotated<double, "lo_offset", gr::Unit<"Hz">, gr::Doc<"RF frontend offset from the center">> lo_offset = 0.0;
-    gr::Annotated<std::vector<std::string>, "tx_antennae", gr::Doc<"transmit connector per listed channel, or one for all">> tx_antennae;
-    /*| contract: start() writes it before it reads the transmit surface and builds the
-            streamer.
-        verified-by: uhd.transmit-side
-    */
-    gr::Annotated<std::string, "subdev", gr::Doc<"transmit frontend as a subdevice spec, 'A:A'; empty keeps the device's">> subdev;
-    /*| contract: one streamer carries the device channels listed, the first fed from in and
-            the second from in2. A start refuses, before it opens the device, a list of no
-            channel or of three, a channel listed twice, a connected in2 with one channel
-            listed and two channels with in2 unconnected. It refuses after the open a channel
-            the device does not offer under the subdevice spec in force, before any stream is
-            built.
-        contract: the sample rate, the frequency, the overall and element gain and the filter
-            apply to every listed channel alike, as the source applies them, and the first
-            channel answers every read-back and the surface. tx_antennae names a connector per
-            listed channel in the same order, and a single name applies to all of them.
-        why: a B210's two transmit chains share one local oscillator and one converter clock,
-            as its two receive chains do.
-        verified-by: sink.uhd-feeds-one-or-two-channels
-        verified-by: sink.uhd-two-channels-send-together
-        verified-by: uhd.tx-two-channels
-    */
-    gr::Annotated<std::vector<gr::Size_t>, "channels", gr::Doc<"device channels fed from in and in2">> channels = std::vector<gr::Size_t>{0U};
-    gr::Annotated<std::string, "wire_format", gr::Doc<"'sc16' or 'sc8'">>                                             wire_format  = std::string("sc16");
-    gr::Annotated<std::string, "clock_source", gr::Doc<"reference the device is disciplined by">>                     clock_source;
-    gr::Annotated<std::string, "time_source", gr::Doc<"source of the timing edge">>                                   time_source;
-    gr::Annotated<double, "master_clock_rate", gr::Unit<"Hz">, gr::Doc<"converter clock; 0 lets UHD choose">>         master_clock_rate = 0.0;
-    gr::Annotated<double, "send_frame_size", gr::Unit<"B">, gr::Doc<"transport frame bytes; 0 lets UHD choose">>      send_frame_size   = 0.0;
-    gr::Annotated<double, "num_send_frames", gr::Doc<"transport frames; 0 lets UHD choose">>                          num_send_frames   = 0.0;
-    gr::Annotated<double, "send_buff_size", gr::Unit<"B">, gr::Doc<"socket buffer bytes; 0 lets UHD choose">>         send_buff_size    = 0.0;
-    gr::Annotated<double, "queue_duration", gr::Unit<"s">, gr::Doc<"transmit queue length in time">>                 queue_duration  = QueueBound{}.seconds;
-    gr::Annotated<double, "queue_max_bytes", gr::Unit<"B">, gr::Doc<"most bytes the transmit queue takes">>          queue_max_bytes = QueueBound{}.maxBytes;
-    /*| contract: where the drain thread runs, as on the source: priority 0 to 1 and a
-            processor.
-        verified-by: controls.uhd-thread-placement-is-the-callers
-    */
-    gr::Annotated<double, "thread_priority", gr::Doc<"transmit thread real-time priority, 0 to 1; 0 keeps the system's">> thread_priority = 0.0;
-    gr::Annotated<double, "cpu", gr::Doc<"transmit thread's processor; -1 keeps the system's choice">>                cpu             = -1.0;
+    struct Settings {
+        gr::Annotated<std::string, gr::Visible, gr::StoppedOnly, gr::Doc<"UHD addr kwargs; serial=<s>,type=b200">> device_parameter;
+        gr::Annotated<double, gr::Unit<"Hz">, gr::Visible, gr::StoppedOnly, gr::Doc<"transmit sample rate">> sample_rate = kDefaultRateHz;
+        gr::Annotated<std::vector<double>, gr::Unit<"Hz">, gr::Visible, gr::Doc<"transmit center frequency, per channel or one on a B2xx">> frequency = std::vector<double>{kDefaultFrequencyHz};
+        gr::Annotated<std::vector<double>, gr::Unit<"dB">, gr::Visible, gr::Doc<"overall transmit gain per listed channel">> gains  = std::vector<double>{0.0};
+        /*| contract: as the source's gain_elements: one gain per element of the open unit, a
+                list of one entry per listed channel, written after the overall gain, bounded to
+                the element's range and assigned from the device after any gain write.
+            verified-by: sink.uhd-a-control-writes-through-its-setting
+        */
+        gr::Annotated<gr::property_map, gr::Doc<"per-element transmit gain per listed channel, dB">> gain_elements;
+        gr::Annotated<double, gr::Unit<"ppm">, gr::Doc<"reference error in parts per million">>             frequency_correction = 0.0;
+        /*| contract: the distance of the RF frontend from the center. The digital converter
+                moves the band back onto the center, and the LO leakage leaves the device that far
+                off it. A positive offset puts the frontend above the center. Zero lets UHD place
+                the frontend. Each tune bounds the offset to half the rate in force either side.
+                The analog filter the start sets from the rate widens by twice the offset in force.
+                A change retunes the running stream. A tune the coverage refuses fails the start,
+                and at a set() fails the key, the tuner keeping the tune before it.
+            verified-by: sink.uhd-tunes-with-the-lo-offset
+            verified-by: uhd.tx-lo-offset-setting-moves-the-transmit-frontend
+        */
+        gr::Annotated<std::vector<double>, gr::Unit<"Hz">, gr::Doc<"transmit frontend offset, per channel or one on a B2xx">> lo_offset = std::vector<double>{0.0};
+        gr::Annotated<std::vector<std::string>, gr::Doc<"transmit connector per listed channel">> output;
+        /*| contract: the analog filter width of each listed channel, zero following the rate and
+                that channel's LO offset, as on the source.
+        */
+        gr::Annotated<std::vector<double>, gr::Unit<"Hz">, gr::Doc<"transmit filter width; one entry on a B2xx; 0 follows the rate">> bandwidth = std::vector<double>{0.0};
+        /*| contract: start() writes it before it reads the transmit surface and builds the
+                streamer.
+            verified-by: uhd.transmit-side
+        */
+        gr::Annotated<std::string, gr::StoppedOnly, gr::Doc<"transmit frontend as a subdevice spec, 'A:A'; empty keeps the device's">> subdev;
+        /*| contract: one streamer carries the device channels listed, the first fed from in and
+                the second from in2. The check refuses a list of no channel or of three and a
+                channel listed twice; a start refuses a connected in2 with one channel listed and
+                two channels with in2 unconnected, and after the open a channel the device does not
+                offer under the subdevice spec in force, before any stream is built.
+            contract: frequency, gains and output hold one entry per listed channel in
+                the same order, as on the source, and each entry is written to its channel. On a
+                read B200, B210, B200mini, B205mini or B206mini, frequency, lo_offset and bandwidth hold one
+                entry, which every channel takes. The sample rate applies to every listed channel
+                alike, and the first channel answers the surface.
+            trap: a B210's two transmit chains share one local oscillator and one converter
+                clock, as its two receive chains do. frequency states what each channel reads
+                back.
+            verified-by: sink.uhd-feeds-one-or-two-channels
+            verified-by: sink.uhd-two-channels-send-together
+            verified-by: uhd.tx-two-channels
+        */
+        gr::Annotated<std::vector<gr::Size_t>, gr::StoppedOnly, gr::Doc<"device channels fed from in and in2">> channels = std::vector<gr::Size_t>{0U};
+        gr::Annotated<std::string, gr::StoppedOnly, gr::Doc<"'sc16' or 'sc8'">>                             wire_format  = std::string("sc16");
+        gr::Annotated<std::string, gr::StoppedOnly, gr::Doc<"reference the device is disciplined by">>      clock_source;
+        gr::Annotated<std::string, gr::StoppedOnly, gr::Doc<"source of the timing edge">>                   time_source;
+        gr::Annotated<double, gr::Unit<"Hz">, gr::StoppedOnly, gr::Doc<"converter clock; 0 lets UHD choose">> master_clock_rate = 0.0;
+        /*| contract: on a B2xx with no num_send_frames, as a setting or a device-string key, the
+                sink opens 20 ms of frames at the rate asked for, at most 4 MiB of them (17 ms at
+                61.44 MS/s), in UHD's own frame of 8176 bytes, 2040 samples in sc16, unless
+                send_frame_size is given; every other unit keeps UHD's sizes. A count given leaves
+                the frame to UHD; a frame given gets a count of 20 ms of it, at least 16 frames,
+                under the same 4 MiB. transport_depth states the frames in use.
+            trap: UHD sizes every B2xx transmit packet of the process from the first transmit
+                stream's frame. A later send_frame_size smaller than that frame overruns UHD's
+                buffers. Keep one send frame on every B2xx of a process.
+            trap: UHD's own 16 frames on a B2xx cover 0.53 ms at 61.44 MS/s.
+            verified-by: uhd.a-b2xx-sink-opens-with-the-transport-of-the-rule
+        */
+        gr::Annotated<double, gr::Unit<"B">, gr::StoppedOnly, gr::Doc<"send frame bytes; 0: the B2xx rule or UHD's">>       send_frame_size = 0.0;
+        gr::Annotated<double, gr::StoppedOnly, gr::Doc<"send frames; 0: the B2xx rule or UHD's (N2xx 32)">>                  num_send_frames = 0.0;
+        gr::Annotated<double, gr::Unit<"B">, gr::StoppedOnly, gr::Doc<"socket buffer bytes; 0 lets UHD choose">>             send_buff_size  = 0.0;
+        gr::Annotated<double, gr::Unit<"s">, gr::StoppedOnly, gr::Doc<"transmit queue length in time">>                      queue_duration  = QueueBound{}.seconds;
+        gr::Annotated<double, gr::Unit<"B">, gr::StoppedOnly, gr::Doc<"most bytes the transmit queue takes">>                queue_max_bytes = QueueBound{}.maxBytes;
+        /*| contract: where the drain thread runs, as on the source: priority 0 to 1 and a
+                processor.
+        */
+        gr::Annotated<double, gr::StoppedOnly, gr::Doc<"transmit thread real-time priority, 0 to 1; 0 keeps the system's">>  thread_priority = 0.0;
+        gr::Annotated<double, gr::StoppedOnly, gr::Doc<"transmit thread's processor; -1 keeps the system's choice">>         cpu             = -1.0;
 
-    GR_MAKE_REFLECTABLE(Sink, in, in2, device, device_parameter, sample_rate, frequency, tx_gains, frequency_correction, lo_offset, tx_antennae, subdev, channels, wire_format, clock_source, time_source, master_clock_rate,
-                        send_frame_size, num_send_frames, send_buff_size, queue_duration, queue_max_bytes, thread_priority, cpu);
+        GR_MAKE_REFLECTABLE(Settings, device_parameter, sample_rate, frequency, gains, gain_elements, frequency_correction, lo_offset, output, bandwidth, subdev, channels, wire_format,
+                            clock_source, time_source, master_clock_rate, send_frame_size, num_send_frames, send_buff_size, queue_duration, queue_max_bytes, thread_priority, cpu);
+    } settings;
+
+    /*| contract: the readings a host reads through get(): stream_state, a word of
+            stream_state; the gaps the radio reported, the packets the link lost, the packets
+            that arrived late, the bursts acknowledged and what the last stop could not get out,
+            each from the start of the run; the queue in front of the radio, the send transport,
+            the analog filter the device settled on, NaN before a read. transport_depth holds
+            the samples of one channel the send frames hold and socket_buffer the socket
+            buffer's bytes, as TransportDepth's framesReading() and bufferReading() state them.
+            publishUnitFacts states the unit's facts. Each device sensor of kUnitSensorIds holds
+            the newest reading of the unit as publishSensorReadings types it, lo_locked a list
+            of lock words, one per running channel in order, the empty list on a frontend
+            that lists no such sensor, and board_sensors every other
+            reading of the unit by its id. A reading the unit did not state reads NaN, unread
+            or empty. Each of them, the transport and the filter read so before the first
+            start, from the entry of a start until the stream states them and from a stop on,
+            and lo_locked the empty list from the entry of a start until the open has read
+            the unit and from a stop on, as publishNotStated() leaves them. link_speed reads
+            NaN until an open has read a unit that states it. current_sample_rate and
+            current_frequency state the rate and the tune the device holds while the block
+            runs, the tune one entry per listed channel, with the reason where it lies further
+            than kReadingToleranceHz from the value set; each reads not stated from the entry
+            of a start to the open and from a stop on. radio is the block's static
+            description, a YAML text.
+        frame: start() and stop() publish the stream state and the model, the work call the
+            counts once a second and the current_ readings behind the apply of a batch, whether
+            or not samples wait, and the sensor thread the device sensors after each sweep.
+            start() publishes the current_ readings, and radio as publishRadio() states.
+        trap: no thread assigns a member here; every value goes out by publish().
+        verified-by: sink.uhd-a-stop-reads-not-stated, sink.uhd-states-the-rate-in-force
+    */
+    struct Status {
+        std::string      stream_state = std::string(stream_state::kStopped);
+        std::uint64_t    underrun_events = 0U;
+        std::uint64_t    sequence_errors = 0U;
+        std::uint64_t    late_packets    = 0U;
+        std::uint64_t    burst_acks      = 0U;
+        std::uint64_t    unsent_at_stop  = 0U;
+        std::uint64_t    queued_samples  = 0U;
+        double           transport_depth = description::kNotRead, socket_buffer = description::kNotRead;
+        double           current_bandwidth = description::kNotRead;
+        std::string      device_model, serial, firmware_version, fpga_version, frontend;
+        double           link_speed = description::kNotRead;
+        std::string      ref_locked = std::string(description::kUnread), mimo_locked = std::string(description::kUnread), gps_locked = std::string(description::kUnread),
+                         gpsdo = std::string(description::kUnread);
+        double           gps_time = description::kNotRead, gps_servo_state = description::kNotRead, gps_servo_health = description::kNotRead, gps_servo_tracking = description::kNotRead;
+        double           gps_phase_offset = description::kNotRead, time_last_pps = description::kNotRead, temp = description::kNotRead;
+        std::string      gps_servo, gps_gpgga, gps_gprmc;
+        std::vector<std::string> lo_locked;
+        gr::property_map board_sensors;
+        double              current_sample_rate = description::kNotRead;
+        std::vector<double> current_frequency;
+        std::string      radio = closedRadio();
+
+        GR_MAKE_REFLECTABLE(Status, stream_state, underrun_events, sequence_errors, late_packets, burst_acks, unsent_at_stop, queued_samples, transport_depth, socket_buffer, current_bandwidth,
+                            device_model, serial, firmware_version, fpga_version, frontend, link_speed, ref_locked, mimo_locked, gps_locked, gpsdo, gps_time, gps_servo_state, gps_servo_health,
+                            gps_servo_tracking, gps_phase_offset, time_last_pps, temp, gps_servo, gps_gpgga, gps_gprmc, lo_locked, board_sensors, current_sample_rate, current_frequency, radio);
+    } status;
+
+    GR_MAKE_REFLECTABLE(Sink, in, in2, settings, status);
 
     // The longest one send may block. It is longer than any chunk the drain hands over, so a
     // send that reaches it has met a device that stopped consuming.
@@ -178,9 +267,10 @@ channels one send carries both, so a burst tag on either input marks the burst o
     std::mutex                  _sendMutex;     // one sender at a time on the streamer
     std::mutex                  _teardownMutex; // one hardwareTeardown() owner at a time
     mutable std::mutex          _sensorMutex;   // one sensor sweep at a time, and the lifetime bound on the handle a sweep snapshots
-    std::mutex                  _startMutex;    // held by a start while its reference wait holds a handle
+    std::mutex                  _startMutex;    // held by a start while its reference wait holds a handle, and again across its write of streaming
     std::atomic<bool>           _stopping{false}; // raised by a teardown, lowered by the next start
     std::atomic<bool>           _deviceUp{false};
+    bool                        _hookSetUp = false; // the hook's alone, which core serializes
     std::atomic<bool>           _drainDead{false}; // the drain met a send it could not place
     std::atomic<bool>           _bursting{false};  // a burst is open on the streamer
     std::atomic<bool>           _held{false};      // a pause ended the burst
@@ -233,7 +323,27 @@ channels one send carries both, so a burst tag on either input marks the burst o
     */
     double                              _askedRateHz = 0.0;
     bool                                _joined      = false;
-    std::optional<HeldForRun<std::vector<gr::Size_t>>> _heldForRun;
+    double                              _sendFramesAsked  = 0.0;   // num_send_frames in the open address, zero for UHD's own; guarded by _ctrlMutex
+    bool                                _sendFramesByRule = false; // the B2xx rule put num_send_frames in the open address; guarded by _ctrlMutex
+    double                              _sendBuffAsked    = 0.0;   // send_buff_size in the open address, zero for UHD's own; guarded by _ctrlMutex
+    /*| role: the unit the sink's last open read, which its check and its description share,
+            as on the source: the truth record, the coverage at the rate in force
+            and that rate. Guarded by _probedMutex. A stop keeps it; under another
+            device_parameter the check tests no unit, and the next start forgets it.
+        verified-by: sink.uhd-a-stop-keeps-the-unit-read-until-the-device-changes
+    */
+    struct ProbedDomain {
+        bool                                   probed = false;
+        DeviceTruth                            truth;
+        std::vector<std::pair<double, double>> coverage;
+        double                                 rateHz = 0.0;
+        std::size_t                            channels = 0UZ; // the transmit channels the unit offers
+        std::string                            deviceParameter{}; // the device_parameter the open read it under
+    };
+    ProbedDomain                        _probed;
+    Settings                            _heldSettings{}; // the settings as the hook last left them, as Source::_heldSettings
+    mutable std::mutex                  _probedMutex; // guards _probed and _heldSettings, so the check never waits on a device call
+    std::string                         _servedRadio = closedRadio(); // the description radio holds, publishRadio()'s alone
     double         _appliedFreqHz = 0.0;
     /*| invariant: the caller's own request, beside the frequency the tuner reached. The
             commanded value is the request scaled by the reference correction, and at 100 ppm
@@ -243,20 +353,37 @@ channels one send carries both, so a burst tag on either input marks the burst o
     double                                 _appliedRequestHz = 0.0;
     double                                 _actualGainDb     = 0.0;
     double                                 _bwCurHz = 0.0, _bwMinHz = 0.0, _bwMaxHz = 0.0;
-    bool                                   _filterFollowsRate = false; // the start set the filter from the rate and no BANDWIDTH write moved it
+    bool                                   _filterFollowsRate = false; // the start set the filter from the rate
+    std::vector<double>                    _bwEachHz;  // what each listed channel's filter holds
+    std::vector<double>                    _bwAskedHz; // the bandwidth entry of each listed channel in force, 0 where it follows the rate
     std::string                            _actualAntenna;
     std::string                            _wireFormat = "sc16";
     std::vector<std::pair<double, double>> _freqRanges;
     std::size_t                            _maxSendSamples = 0UZ;
-    std::size_t                            _deviceHeldBytes = kDeviceHeldBytes; // deviceHeldBytesFor the open address
+    std::size_t                            _deviceHeldBytes = kDeviceHeldBytes; // deviceHeldBytesFor the address the device was opened with
     QueueBound                             _queueBound;                         // queue_duration and queue_max_bytes as the last sizing read them
     mutable SensorNames                    _sensorNames;              // timed at the first sweep of a run
     mutable bool                           _sensorNamesTaken = false; // whether that sweep has kept them
+    /*| frame: whether the frontend of the unit this start read lists lo_locked, as the
+            record's listsChannelSensor() answers. publishNotStated() clears it, at the entry
+            of a start and at a stop, and start() sets it from the read.
+    */
+    std::atomic<bool>                      _loLockStated{false};
     std::vector<std::size_t>               _channels{0UZ};          // the device channels in and in2 feed, written by start() before the device opens
     std::atomic<std::size_t>               _channelCount{1UZ};      // their count, for a reader on another thread
-    std::atomic<double>                    _refLockWaitMs{0.0};
-    std::optional<double>                  _freqWrittenHz, _loOffsetWrittenHz, _rateWrittenHz, _gainWrittenDb, _bwWrittenHz;
+    std::optional<double>                  _freqWrittenHz, _rateWrittenHz;
+    std::optional<std::vector<double>>     _loOffsetWrittenHz; // per listed channel, bounded
+    std::vector<std::optional<double>>     _bwWrittenHz;       // per listed channel
+    std::vector<double>                    _freqWrittenOthersHz; // the tune of each listed channel past the first
+    GainsWritten                           _gainsWritten;        // the overall gains in force
+    std::vector<double>                    _appliedOthersRequestHz; // what each listed channel past the first holds, in the frame the caller asks in
     std::optional<std::vector<std::string>> _antennaWritten;
+    /*| frame: what the sink's device sensors hold, and the thread that sweeps the device for
+            them, from the start that armed the device to the teardown.
+    */
+    SensorCache                             _sensorCache;
+    std::chrono::steady_clock::time_point   _readingsAt{}; // when the work call next publishes the readings; the work call's alone
+    std::uint64_t                           _sweepsMade = 0U; // the work call's alone
 
     /*| invariant: the ring is declared before the threads that index it. Members are
             destroyed in reverse declaration order, so a buffer declared after a ConsumerThread
@@ -302,6 +429,7 @@ channels one send carries both, so a burst tag on either input marks the burst o
     bool                  _burstTagReported = false; // a mistyped burst tag was reported this run; the work call's alone
     ConsumerThread                   _drain;          // the ring into the streamer
     ConsumerThread                   _async;          // the device's asynchronous channel
+    CurrentValues                    _current;
     ControlProperties     _controlProperties{this};
     Snapshot<SurfaceValues>       _surfaceValues; // what controlSurface() reads, published by publishSurfaceLocked()
     TeardownGuard<Sink>           _teardown{this}; // the last member, so its teardown runs first
@@ -314,27 +442,6 @@ channels one send carries both, so a burst tag on either input marks the burst o
     }
 
     void publishSurfaceLocked() { _surfaceValues.publish({.truth = _openTruth, .rateHz = _rateActualHz, .filterHz = _bwCurHz, .clockHz = _clockInForceHz, .wireFormat = _wireFormat, .channelCount = _channels.size()}); }
-
-    /*| contract: the value one control holds, in the unit its descriptor states: the filter the
-            device settled on, and a gain element's gain read back from the device. Nothing for
-            the antenna, whose write takes effect at the next settings drain. */
-    std::optional<double> controlValue(const std::string& id) {
-        CtrlGuard guard(_ctrlMutex, _deviceUp);
-        if (!guard) {
-            return std::nullopt;
-        }
-        if (id == "BANDWIDTH") {
-            return _bwCurHz / 1e6;
-        }
-        if (_usrp == nullptr || !gainElementNamed(_openTruth, id, "uhd::Sink") || id.empty()) {
-            return std::nullopt;
-        }
-        try {
-            return _usrp->get_tx_gain(id, _channels.front());
-        } catch (const std::exception&) {
-            return std::nullopt;
-        }
-    }
 
     // ---- discovery and the control surface ----------------------------------------------
 
@@ -363,11 +470,12 @@ channels one send carries both, so a burst tag on either input marks the burst o
         verified-by: sink.uhd-feeds-one-or-two-channels
     */
     std::string takeChannelSetting() {
+        const auto& channels = settings.channels;
         if (const auto refusal = channelsRefusal(channels.value, in2.isConnected(), "in2"); refusal.has_value()) {
             return *refusal;
         }
         if (channels->size() > 1UZ && !in2.isConnected()) {
-            return std::format("channels lists {} device channels, and in2 is not connected", channels->size());
+            return text::channelsForPort("in2", false, channels->size());
         }
         _channels.assign(channels->begin(), channels->end());
         _channelCount.store(_channels.size(), std::memory_order_release);
@@ -391,10 +499,11 @@ channels one send carries both, so a burst tag on either input marks the burst o
     */
     static std::vector<ControlDesc> describeControls(const DeviceTruth& t, const TruthContext& ctx, double heldBandwidthHz = 0.0, std::optional<double> clockInForceHz = std::nullopt,
                                                      std::string_view wireFormat = {}, std::size_t channelCount = 1UZ) {
-        std::vector<ControlDesc> out = gainElementControls(t);
+        std::vector<ControlDesc> out = gainElementControls(t, "gain_elements");
         /*| frame: the connector, as an index into the device's own list. A model with one port
                 states one entry, which a caller draws as a single choice rather than as a
-                control it can move.
+                control it can move. A host writes the name of the option, which choices
+                carries, into output.
         */
         if (t.antennas.size() > 1UZ) {
             ControlDesc c;
@@ -408,6 +517,8 @@ channels one send carries both, so a burst tag on either input marks the burst o
             const auto it = std::ranges::find(t.antennas, chooseAntenna(t.antennas, t.antenna));
             c.defValue    = it == t.antennas.end() ? 0.0 : static_cast<double>(std::distance(t.antennas.begin(), it));
             c.isGain      = false;
+            c.setting     = "output";
+            c.choices     = t.antennas;
             out.push_back(std::move(c));
         }
         if (auto bandwidth = bandwidthControl(t, ctx, heldBandwidthHz); bandwidth.has_value()) {
@@ -478,30 +589,30 @@ channels one send carries both, so a burst tag on either input marks the burst o
         return std::max(frame, samples / frame * frame);
     }
 
-    /*| contract: the bytes the open device can hold between the host and the air: the
-            send_buff_size the open address states, and kDeviceHeldBytes where the address
-            states none or a value that fails to parse, is below one or is infinite.
+    /*| contract: the bytes the open device can hold between the host and the air, as the
+            address the device was opened with states them: the send_buff_size it states, or
+            kDeviceHeldBytes where it states none or a value that fails to parse, is below one
+            or is infinite; plus num_send_frames frames of send_frame_size where it states both
+            above zero.
         frame: send_buff_size in the open address is the one figure for the device's transmit
             buffer that UHD gives the host. An N-series takes it as the window its flow control
             lets the host run ahead of the transmit DSP. With none stated, that window is the
             unit's SRAM. A network device's host socket holds that many bytes ahead of the
             device.
+        frame: the send frames are the host's transport, filled before the device takes them.
+            At 61.44 MS/s the B2xx rule states 513 frames of 8176 bytes, 4 MiB, four times the
+            1 MiB assumed for the device itself.
         verified-by: sink.uhd-the-stop-bound-reads-the-stated-buffer
     */
     static std::size_t deviceHeldBytesFor(const ::uhd::device_addr_t& address) {
-        if (!address.has_key("send_buff_size")) {
-            return kDeviceHeldBytes;
-        }
-        double bytes = 0.0;
-        try {
-            bytes = address.cast<double>("send_buff_size", 0.0);
-        } catch (const std::exception&) {
-            return kDeviceHeldBytes;
-        }
+        const double frames     = addressNumber(address, "num_send_frames");
+        const double frameBytes = addressNumber(address, "send_frame_size");
+        const double hostBytes  = frames >= 1.0 && frameBytes >= 1.0 && std::isfinite(frames * frameBytes) ? std::min(frames * frameBytes, 1.0e15) : 0.0;
+        double       bytes      = addressNumber(address, "send_buff_size");
         if (!(bytes >= 1.0) || !std::isfinite(bytes)) {
-            return kDeviceHeldBytes;
+            bytes = static_cast<double>(kDeviceHeldBytes);
         }
-        return static_cast<std::size_t>(std::min(bytes, 1.0e15));
+        return static_cast<std::size_t>(std::min(bytes, 1.0e15) + hostBytes);
     }
 
     /*| contract: why this block cannot start at rateHz, or an empty string where it can. The
@@ -514,7 +625,7 @@ channels one send carries both, so a burst tag on either input marks the burst o
     */
     static std::string startRefusal(double rateHz) {
         if (!(rateHz > 0.0)) {
-            return std::format("uhd: {:.0f} S/s is not a rate this block can start at", rateHz);
+            return text::notPositive(rateHz, "Hz");
         }
         return {};
     }
@@ -523,10 +634,182 @@ channels one send carries both, so a burst tag on either input marks the burst o
 
     bool deviceUp() const { return _deviceUp.load(std::memory_order_acquire); }
 
+    // The widest correction the check takes, in ppm either way, as the source's.
+    static constexpr double kMaxCorrectionPpm = 1000.0;
+
+    /*| contract: refuse what no USRP transmits on, whatever unit the sink opens: a frequency
+            that is not a finite number.
+        verified-by: sink.uhd-a-value-inside-its-widest-domain-is-taken-or-refused
+    */
+    static std::optional<gr::Refused> widestRefusal(const Settings& s) {
+        if (std::ranges::any_of(s.frequency.value, [](double hz) { return !std::isfinite(hz); })) {
+            return gr::Refused(s.frequency, text::kNotFinite);
+        }
+        return std::nullopt;
+    }
+
+    // A copy of what the check reads of the open unit, taken under _probedMutex.
+    ProbedDomain probedDomain() const {
+        std::lock_guard lock(_probedMutex);
+        return _probed;
+    }
+
+    /*| contract: the static description of the transmit side of the unit a domain describes,
+            from the tables the check and the hook read, as the source's states. For a domain no
+            open read, each domain is the widest of the family, or no bound where no figure covers every model. The gains carry a caution, since the
+            sink radiates. The text depends on the domain alone, never on the settings.
+        verified-by: sink.uhd-describes-the-model-it-drives,
+            sink.uhd-a-value-inside-its-widest-domain-is-taken-or-refused
+    */
+    static description::Document descriptionFor(const ProbedDomain& probed) {
+        using description::Domain;
+        const Settings      defaults{};
+        const DescribedUnit u{.probed = probed.probed, .truth = &probed.truth, .coverage = probed.coverage, .rateHz = probed.rateHz, .channels = probed.channels};
+        const std::string   snap  = u.probed ? std::string("nearest") : std::string{};
+        const std::string   power = "Radiates the input at the gain set. A transmission needs a license or a shielded load.";
+
+        description::Document doc;
+        doc.direction = std::string(description::kOut);
+        doc.title     = titleOf(u, "transmitter");
+        doc.comments  = {"gains is the overall gain of each channel. UHD spreads it over the elements, and gain_elements then states each element.",
+             "A stream of two channels feeds the second listed channel from in2."};
+        doc.whole = {
+            {.key = "device_parameter", .details = "The value is a UHD device address, such as serial=<serial> or type=b200. An empty value opens the first unit found.", .takes = Domain::text(),
+             .change = radio::changeOf(defaults.device_parameter), .defaultValue = radio::defaultOf(defaults.device_parameter.value)},
+            {.key = "sample_rate", .details = "A rate that no master clock of the unit reaches fails the start.", .unit = "S/s", .takes = rateDomain(u), .shared = true,
+             .change = radio::changeOf(defaults.sample_rate), .snap = "nearest", .affects = {"frequency", "lo_offset", "bandwidth"}, .defaultValue = radio::defaultOf(defaults.sample_rate.value)},
+            {.key = "frequency_correction", .details = "The correction scales the tune and leaves the sample rate as it is. A positive value states a reference that runs fast.", .unit = "ppm",
+             .takes = Domain::rangeOf(-kMaxCorrectionPpm, kMaxCorrectionPpm), .defaultValue = radio::defaultOf(defaults.frequency_correction.value)},
+            {.key = "subdev", .description = "Chooses which frontends of the unit transmit, in channel order.", .details = "The form is slot:frontend, such as A:A. An empty value keeps the unit's own.", .takes = Domain::text(),
+             .change = radio::changeOf(defaults.subdev), .affects = {"channels"}, .defaultValue = radio::defaultOf(defaults.subdev.value)},
+            {.key = "channels", .description = "Picks the device channels the block feeds from in and in2.", .details = "The list holds one or two channels, none twice.",
+             .takes = channelsDomain(u), .change = radio::changeOf(defaults.channels), .defaultValue = radio::defaultOf(defaults.channels.value)},
+            {.key = "wire_format", .description = "Chooses the sample format on the link, sc16 or sc8.", .details = "The value sc8 carries twice the rate of sc16 at half the resolution.", .takes = Domain::namesOf(wireFormats()),
+             .change = radio::changeOf(defaults.wire_format), .defaultValue = radio::defaultOf(defaults.wire_format.value)},
+            {.key = "clock_source", .description = "Decides which 10 MHz reference the unit follows.", .details = "An empty value keeps the unit's own selection.",
+             .takes = sourcesDomain(u, probed.truth.clockSources), .shared = true, .change = radio::changeOf(defaults.clock_source), .defaultValue = radio::defaultOf(defaults.clock_source.value)},
+            {.key = "time_source", .description = "Decides where the PPS edge the device time latches on comes from.", .details = "An empty value keeps the unit's own selection.",
+             .takes = sourcesDomain(u, probed.truth.timeSources), .shared = true, .change = radio::changeOf(defaults.time_source), .defaultValue = radio::defaultOf(defaults.time_source.value)},
+            {.key = "master_clock_rate", .description = "Fixes the converter clock the sample rates divide.", .details = "A value of 0 lets UHD choose the clock for the sample rate.", .unit = "Hz",
+             .takes = clockDomain(u), .shared = true, .change = radio::changeOf(defaults.master_clock_rate), .affects = {"sample_rate"}, .defaultValue = radio::defaultOf(defaults.master_clock_rate.value)},
+            {.key = "send_frame_size", .description = "Fixes the bytes of one send frame on the link.", .details = "A value of 0 gives a B2xx frames of 1 ms, and leaves other units to UHD.", .unit = "B",
+             .takes = Domain::rangeOf(std::nullopt, std::nullopt), .change = radio::changeOf(defaults.send_frame_size), .defaultValue = radio::defaultOf(defaults.send_frame_size.value)},
+            {.key = "num_send_frames", .description = "Fixes how many send frames the transport holds.", .details = "A value of 0 gives a B2xx 20 ms of frames, and leaves other units to UHD.",
+             .takes = Domain::rangeOf(std::nullopt, std::nullopt), .change = radio::changeOf(defaults.num_send_frames), .defaultValue = radio::defaultOf(defaults.num_send_frames.value)},
+            {.key = "send_buff_size", .description = "Fixes the bytes of the send socket buffer.", .details = "A value of 0 lets UHD choose.", .unit = "B", .takes = Domain::rangeOf(std::nullopt, std::nullopt),
+             .change = radio::changeOf(defaults.send_buff_size), .defaultValue = radio::defaultOf(defaults.send_buff_size.value)},
+            {.key = "queue_duration", .description = "Bounds how much time the queue in front of the radio holds.", .unit = "s", .takes = Domain::rangeOf(std::nullopt, std::nullopt),
+             .change = radio::changeOf(defaults.queue_duration), .defaultValue = radio::defaultOf(defaults.queue_duration.value)},
+            {.key = "queue_max_bytes", .description = "Bounds the bytes the queue in front of the radio holds.", .unit = "B", .takes = Domain::rangeOf(std::nullopt, std::nullopt),
+             .change = radio::changeOf(defaults.queue_max_bytes), .defaultValue = radio::defaultOf(defaults.queue_max_bytes.value)},
+            {.key = "thread_priority", .description = "Raises the transmit thread to a real-time priority.", .details = "The scale runs from 0 to 1. A value of 0 keeps the priority the system gives.",
+             .takes = Domain::rangeOf(std::nullopt, std::nullopt), .change = radio::changeOf(defaults.thread_priority), .defaultValue = radio::defaultOf(defaults.thread_priority.value)},
+            {.key = "cpu", .description = "Pins the transmit thread to one processor.", .details = "A value of -1 keeps the system's choice.", .takes = Domain::rangeOf(std::nullopt, std::nullopt),
+             .change = radio::changeOf(defaults.cpu), .defaultValue = radio::defaultOf(defaults.cpu.value)},
+        };
+        // The LO and the filter, under common where the unit holds one for the direction, as on the source.
+        const bool                        oneFrontend = u.probed && holdsOneFrontendPerDirection(probed.truth);
+        std::vector<description::Setting> frontend{
+            {.key = "frequency", .details = u.probed ? "The coverage is the unit's at the rate in force. An LO offset narrows it where the frontend cannot reach the center plus the offset."
+                                                     : "On a B200-series unit both channels share one LO, and the list takes one entry once the unit is read.",
+             .unit = "Hz", .takes = frequencyDomain(u), .defaultValue = radio::defaultOf(defaults.frequency.value)},
+            {.key = "lo_offset", .description = "Moves the RF frontend and its LO leakage off the center.", .details = "A value of 0 lets UHD place the frontend. Each tune bounds it to half the rate either side. The setting keeps the value asked.",
+             .unit = "Hz", .takes = loOffsetDomain(u), .snap = snap, .affects = {"frequency", "bandwidth"}, .defaultValue = radio::defaultOf(defaults.lo_offset.value)},
+            {.key = "bandwidth", .description = "Narrows or widens the analog filter after the converter.", .details = "A value of 0 lets the filter follow the rate and twice the LO offset.", .unit = "Hz",
+             .takes = bandwidthDomain(u), .defaultValue = radio::defaultOf(defaults.bandwidth.value)},
+        };
+        if (oneFrontend) {
+            for (description::Setting& f : frontend) {
+                f.details += " The unit holds one for both channels, and the list takes one entry.";
+                f.shared = true;
+            }
+        }
+        for (std::size_t i = 0; i < describedChannels(u); ++i) {
+            doc.channel.push_back({.name = std::to_string(i),
+                .settings = {
+                    {.key = "gains", .details = "UHD spreads the value over the elements of the chain.", .unit = "dB", .takes = gainDomain(u), .snap = snap, .affects = {"gain_elements"}, .caution = power,
+                     .defaultValue = radio::defaultOf(defaults.gains.value)},
+                    {.key = "output", .description = "Chooses the connector the channel transmits on.", .details = "An empty list keeps the unit's own connector.", .takes = pathDomain(u, "output"),
+                     .defaultValue = radio::defaultOf(defaults.output.value)},
+                    {.key = "gain_elements", .details = "A write moves `gains`, which then states the overall gain.", .unit = "dB", .takes = elementsDomain(u), .snap = snap, .affects = {"gains"}, .caution = power,
+                     .defaultValue = radio::defaultOf(defaults.gain_elements.value)},
+                },
+                .sensors = channelSensors(false, u)});
+            if (!oneFrontend) {
+                doc.channel.back().settings.insert(doc.channel.back().settings.end(), frontend.begin(), frontend.end());
+            }
+            doc.channel.back().sensors.push_back(description::currentFrequencySensor()); // one entry per listed channel, whether or not the frontend is shared
+        }
+        if (oneFrontend) {
+            doc.whole.insert(doc.whole.end(), frontend.begin(), frontend.end());
+        }
+        using ST    = description::SensorType;
+        doc.sensors = description::txStreamSensors<Status>("The name of the motherboard, as UHD states it.");
+        doc.sensors.insert(doc.sensors.end(), {
+            {.key = "underrun_events", .description = "Counts the gaps in the transmission the unit reported since the start.", .unit = "events", .type = ST::integer},
+            {.key = "sequence_errors", .description = "Counts the packets the link lost since the start.", .unit = "packets", .type = ST::integer},
+            {.key = "late_packets", .description = "Counts the packets that reached the unit after their time.", .unit = "packets", .type = ST::integer},
+            {.key = "burst_acks", .description = "Counts the bursts the unit acknowledged since the start.", .unit = "events", .type = ST::integer},
+            {.key = "unsent_at_stop", .description = "Counts the samples the last stop left unsent.", .unit = "samples", .type = ST::integer},
+            {.key = "queued_samples", .description = "Counts the samples waiting in front of the radio.", .unit = "samples", .type = ST::integer},
+        });
+        std::ranges::move(transportSensors(false), std::back_inserter(doc.sensors));
+        doc.sensors.push_back({.key = "current_bandwidth", .description = "Reports the width the analog filter settled on.", .details = std::string(description::kNotStatedNumber), .unit = "Hz", .type = ST::number, .resolution = 1000.0});
+        std::ranges::move(unitFactSensors(), std::back_inserter(doc.sensors));
+        std::ranges::move(unitSensors(u), std::back_inserter(doc.sensors));
+        return doc;
+    }
+
+    // The sink's description before any open, defined after the class, which it needs whole.
+    static std::string closedRadio();
+
+    /*| contract: as Source::publishRadio(): the sink's description goes out where its text
+            moved, from start(): at its entry where forgetOtherUnit() forgets the unit, and right
+            after the open read the unit. A stop keeps the text of the last unit read.
+        verified-by: sink.uhd-describes-the-model-it-drives
+    */
+    void publishRadio() {
+        std::string text = description::render(radioDescription());
+        if (text != _servedRadio) {
+            _servedRadio = text;
+            this->publish(description::kStatusKey, std::move(text));
+        }
+    }
+
+    // The hook leaves its settings in _heldSettings at each return.
+    struct HeldKept {
+        Sink&           block;
+        const Settings& s;
+        HeldKept(Sink& owner, const Settings& settings) : block(owner), s(settings) {}
+        HeldKept(const HeldKept&)            = delete;
+        HeldKept& operator=(const HeldKept&) = delete;
+        ~HeldKept() {
+            std::lock_guard lock(block._probedMutex);
+            block._heldSettings = s;
+        }
+    };
+
+    // As Source::forgetOtherUnit(), at the entry of start().
+    void forgetOtherUnit() {
+        {
+            std::lock_guard lock(_probedMutex);
+            if (!_probed.probed || _probed.deviceParameter == settings.device_parameter.value) {
+                return;
+            }
+            _probed = {};
+        }
+        publishRadio();
+    }
+
+    // The description the sink serves: of the last unit an open read, or the widest.
+    description::Document radioDescription() const {
+        std::lock_guard lock(_probedMutex);
+        return descriptionFor(_probed);
+    }
+
     /*| contract: always zero for this family.
         why: a USRP keys down for a gap and reports it as an event with no length.
             underrunEvents() counts the gaps.
-        verified-by: uhd.tx-underrun
     */
     std::uint64_t underrunSamples() const { return _counters.underrunSamples.load(std::memory_order_relaxed); }
 
@@ -534,7 +817,6 @@ channels one send carries both, so a burst tag on either input marks the burst o
             the radio raised, and not a count of samples.
         frame: the events counted are a starved transmitter and a packet that ran out mid-way. A
             packet the link lost is counted by sequenceErrors() instead.
-        verified-by: uhd.tx-underrun
     */
     std::uint64_t underrunEvents() const { return _counters.underrunEvents.load(std::memory_order_relaxed); }
 
@@ -570,7 +852,7 @@ channels one send carries both, so a burst tag on either input marks the burst o
             two channels an end counts once both chains have acknowledged it, and with one
             channel every acknowledgment counts, whichever chain it names.
         why: each transmit chain of a stream acknowledges an end of burst on its own.
-        verified-by: sink.uhd-counts-the-burst-acknowledgment
+        verified-by: sink.uhd-counts-transmit-events-by-bit
         verified-by: sink.uhd-two-channels-send-together
     */
     std::uint64_t burstAcks() const {
@@ -595,9 +877,10 @@ channels one send carries both, so a burst tag on either input marks the burst o
             stop gave up its wait for the acknowledgment or could not place its end of burst,
             and zero where the device acknowledged the end or no burst was open. A start sets it
             back to zero.
-        frame: deviceHeldBytesFor the open address over the bytes one sample takes in the wire
-            format in force. With no send buffer stated that is kDeviceHeldBytes, 262144 samples
-            in sc16 and 524288 in sc8.
+        frame: deviceHeldBytesFor the address the device was opened with, over the bytes one
+            sample takes in the wire format in force. With no send buffer and no send frames
+            stated that is kDeviceHeldBytes, 262144 samples in sc16 and 524288 in sc8; the B2xx
+            rule's frames at 61.44 MS/s add 1048572 in sc16.
         why: every count this block states measures samples the block itself held, and a caller
             moving a stream position back by the counts moves back over no air. What the device
             holds is a debt no reading of this block can measure, so it is stated as a bound
@@ -661,18 +944,6 @@ channels one send carries both, so a burst tag on either input marks the burst o
         return guard ? _appliedRequestHz : 0.0;
     }
 
-    /*| contract: the rate the device runs at, in Hz, as the rate applier last read it back, and
-            zero while the block is down or the control mutex is busy.
-        why: sample_rate carries the request between a settings replay and the applier's
-            write-back, so a caller reading the member in that window states the request as the
-            rate in force: 8 MS/s for an N210 playing 8.333 MS/s.
-        verified-by: sink.uhd-states-the-rate-in-force
-    */
-    double rateInForceHz() const {
-        CtrlGuard guard(_ctrlMutex, _deviceUp, kStatusWait);
-        return guard ? _rateActualHz : 0.0;
-    }
-
     // The wire format the running streamer was built with. A setting's change reaches the
     // streamer at the next start, so between the two they differ.
     std::string wireFormatInForce() const {
@@ -699,15 +970,36 @@ channels one send carries both, so a burst tag on either input marks the burst o
         return std::format("usrp {:.6f} MHz, gain {:.1f} dB, {}", _appliedRequestHz / 1.0e6, _actualGainDb, _actualAntenna);
     }
 
-    // The unit's own name, as the device stated it when this block opened it.
+    /*| contract: the send transport in use: the frames and socket buffer the open address asked
+            for, by the caller or by the B2xx rule, or UHD's defaults for the kind, the frame the
+            streamer chose, and the rate in force. No frame before the streamer exists or after
+            it has gone. A unit another block of the process opened first runs on that block's
+            transport: the reading says so and gives no frame count.
+        verified-by: controls.uhd-the-send-depth-is-stated-in-time
+    */
+    TransportDepth sendDepth() const {
+        std::lock_guard lock(_ctrlMutex);
+        return sendDepthFor(_sendFramesAsked, _sendBuffAsked, _openTruth.deviceKind, _maxSendSamples, _rateActualHz, _wireFormat, _sendFramesByRule, _channels.size(), _joined);
+    }
+
+    // The one line a log gives the unit the sink opened, from the record of its open.
     std::string identity() const {
         CtrlGuard guard(_ctrlMutex, _deviceUp, kStatusWait);
         return guard ? _openTruth.describe() : std::string{};
     }
 
-    // How long start() waited for the reference to lock, in milliseconds. Zero where the
-    // clock source in force was internal, which is waited for not at all.
-    double refLockWaitMs() const { return _refLockWaitMs.load(std::memory_order_acquire); }
+    // The sink publishes the facts of the unit it opened, each a reading, from the same record.
+    void publishUnit() {
+        DeviceTruth truth;
+        {
+            CtrlGuard guard(_ctrlMutex, _deviceUp, kStatusWait);
+            if (!guard) {
+                return;
+            }
+            truth = _openTruth;
+        }
+        publishUnitFacts(truth, [this](std::string_view key, gr::pmt::Value value) { this->publish(key, std::move(value)); });
+    }
 
     // Whether a start's reference wait may go on: false from a teardown's first step until the
     // next start.
@@ -716,65 +1008,132 @@ channels one send carries both, so a burst tag on either input marks the burst o
     // The sweep kinds, named on the block the way a caller asks for them.
     using SensorSweep = capture::uhd::SensorSweep;
 
-    /*| contract: the device's own sensors, read through the sweep both blocks share — the
-            motherboard's, the transmit frontend's under tx_ ids with tx_lo_locked among them,
-            and the reference and timing selections — and then what only this block knows,
-            under tx_ ids: the gaps the radio reported, the packets the link lost and the queue
-            in front of the radio, and the unit it opened. False with nothing published while
+    /*| contract: one sweep of the device's own sensors, read through the sweep both blocks
+            share — the motherboard's, the transmit frontend's of each running channel with
+            lo_locked among them, and the reference and timing selections. False, reading nothing, while
             the device is down, while the control mutex is busy, or where the device goes down
             mid-sweep. Full is every sensor; Brief is the ones the first sweep of the run
-            measured as cheap.
+            measured as cheap. It runs on the sensor thread.
         why: a graph that transmits alone has no receive block beside it to read the device,
             and the reference lock and the transmit synthesizer's lock are the readings that
             say a burst is on frequency.
-        trap: the control mutex is held only to snapshot the handle and the name, and every
-            device read runs outside it, as in the receive block: a GPSDO's full sweep takes the
-            better part of a second. _sensorMutex bounds the life of the snapshot, the teardown
-            taking it before it releases the device, and the cleared _deviceUp aborts a sweep
-            between two reads.
+        trap: the control mutex is held only to snapshot the handle, and every device read runs
+            outside it, as in the receive block: a GPSDO's full sweep takes the better part of a
+            second. _sensorMutex bounds the life of the snapshot, the teardown taking it before
+            it releases the device, and the cleared _deviceUp aborts a sweep between two reads.
     */
-    bool readSensors(std::vector<SensorReading>& out, SensorSweep sweepKind = SensorSweep::Full) const {
+    bool sweepDevice(std::vector<SensorReading>& out, SensorSweep sweepKind) const {
         out.clear();
         std::lock_guard               sweep(_sensorMutex);
         ::uhd::usrp::multi_usrp::sptr usrp;
-        std::string                   what;
         {
             CtrlGuard guard(_ctrlMutex, _deviceUp, kStatusWait);
             if (!guard) {
                 return false;
             }
             usrp = _usrp; // shared: the device outlives a teardown that races this sweep
-            what = _openTruth.describe();
         }
-        if (usrp == nullptr || !sweepDeviceSensors(out, *usrp, sweepKind)) {
-            return false;
-        }
-        appendReadings(out);
-        if (!what.empty()) {
-            out.push_back({.id = "device_model", .label = "Device", .value = std::move(what), .good = true, .brief = false});
-        }
-        return true;
+        return usrp != nullptr && sweepDeviceSensors(out, *usrp, sweepKind);
     }
 
-    /*| contract: this block's own counts, under tx_ ids. The underruns, one per gap the radio
-            reported, are the glance row; the rest are diagnostics.
+    /*| contract: publish this block's own counts, its queue and its send transport as the
+            Status values a host reads.
+        verified-by: sink.uhd-a-stop-reads-not-stated
     */
-    void appendReadings(std::vector<SensorReading>& out) const {
-        out.push_back({.id = "tx_underrun_events", .label = "Underruns", .value = std::format("{}", underrunEvents()), .good = true, .brief = true});
-        out.push_back({.id = "tx_sequence_errors", .label = "Lost packets", .value = std::format("{}", sequenceErrors()), .good = true, .brief = false});
-        out.push_back({.id = "tx_late_packets", .label = "Late packets", .value = std::format("{}", latePackets()), .good = true, .brief = false});
-        out.push_back({.id = "tx_unsent_at_stop", .label = "Unsent at stop", .value = std::format("{} samples", unsentAtStopSamples()), .good = true, .brief = false});
-        out.push_back({.id = "tx_burst_acks", .label = "Bursts acknowledged", .value = std::format("{}", burstAcks()), .good = true, .brief = false});
-        out.push_back({.id = "tx_queued_samples", .label = "Queued", .value = std::format("{} samples", queuedSamples()), .good = true, .brief = false});
+    void publishReadings() {
+        this->publish("underrun_events", underrunEvents());
+        this->publish("sequence_errors", sequenceErrors());
+        this->publish("late_packets", latePackets());
+        this->publish("burst_acks", burstAcks());
+        this->publish("unsent_at_stop", static_cast<std::uint64_t>(unsentAtStopSamples()));
+        this->publish("queued_samples", static_cast<std::uint64_t>(queuedSamples()));
+        const TransportDepth depth = sendDepth();
+        this->publish("transport_depth", depth.framesReading());
+        this->publish("socket_buffer", depth.bufferReading());
+        this->publish("current_bandwidth", analogBandwidthHz() > 0.0 ? analogBandwidthHz() : description::kNotRead);
+    }
+
+    /*| contract: the sink's held device readings, each under its own status key, from the
+            sensor thread. lo_locked is a list of one word per channel of _channels where the
+            frontend of the unit this start read lists the sensor, and the empty list where it
+            lists none, before the open has read a unit and from a stop on. start() calls it
+            with no reading once the open has read the unit, ahead of the reference wait and
+            of the sensor thread: a channel whose lock the frontend lists reads unread until
+            the first sweep, and no sweep is written over.
+        verified-by: sink.uhd-a-unit-states-the-sensors-it-lists
+    */
+    void publishSensors(std::span<const SensorReading> held) {
+        publishSensorReadings(held, _channels, Direction::Transmit, {.loLocked = _loLockStated.load(std::memory_order_acquire)}, [this](std::string_view key, gr::pmt::Value value) { this->publish(key, std::move(value)); });
+    }
+
+    /*| contract: publish each reading the unit states while the sink sends as not stated: every
+            device sensor unread, NaN or empty as publishSensorReadings leaves an empty set,
+            lo_locked the empty list, and transport_depth, socket_buffer and current_bandwidth
+            NaN. It clears _loLockStated: the block holds no unit whose frontend lists the lock.
+            start() calls it at its entry, right behind its write of starting and before the
+            open, and stop() once the unit is released, behind its state word. A stopped block
+            reads what a starting one does, behind a run, behind a failed start and at a second
+            stop alike. The stream state, the counts and the unit's facts are not touched.
+        frame: start()'s and stop()'s threads, each after the teardown has joined the sensor
+            thread.
+        why: a host reads the block while the open waits. The start states each reading itself
+            and rests on no stop before it. Under streaming a device sensor still reads not
+            stated until the sensor thread's first sweep.
+        trap: the case of a start that fails at its open holds the publish ahead of the open and
+            behind the state word, on a block that reads streaming at the entry. The lifecycle
+            enters a start at stopped or failed.
+        verified-by: sink.uhd-a-stop-reads-not-stated,
+            sink.uhd-a-start-that-fails-at-its-open-reads-not-stated
+    */
+    void publishNotStated() {
+        _loLockStated.store(false, std::memory_order_release);
+        publishSensors({});
+        this->publish("transport_depth", description::kNotRead);
+        this->publish("socket_buffer", description::kNotRead);
+        this->publish("current_bandwidth", description::kNotRead);
+        _current.close(*this, {{kCurrentSampleRateSensor, description::kNotRead}, {kCurrentFrequencySensor, std::vector<double>{}}});
+    }
+
+    void currentIs(std::string_view key, const gr::pmt::Value& value, std::string_view reason) { this->publish(key, value, reason); }
+
+    /*| contract: the transmit chain's rate and tune as the current_ readings, each
+            with its reason where it lies further than kReadingToleranceHz from the value
+            set: kept for the work call from the settings hook, published at once from the
+            start. The caller holds _ctrlMutex.
+    */
+    void stateCurrentLocked(const Settings& set, bool fromHook) {
+        if (_rateActualHz > 0.0) {
+            _current.report(*this, fromHook, kCurrentSampleRateSensor, _rateActualHz, holdsAsSet(_rateActualHz, set.sample_rate.value) ? std::string_view{} : text::kNearestRate);
+        }
+        if (_appliedRequestHz > 0.0) {
+            const std::vector<double> held = heldEachLocked();
+            _current.report(*this, fromHook, kCurrentFrequencySensor, held, !eachHoldsAsSet(held, set.frequency.value) ? text::kTuneInForce : std::string_view{});
+        }
+    }
+
+    // The stream state a host reads moves to word, by a publish alone.
+    void streamStateIs(std::string_view word, std::string_view reason = {}) { this->publish(kStreamStateSensor, std::string(word), reason); }
+
+    /*| contract: the readings are due once a second on the work call's thread, which publishes
+            them and asks the sensor thread for a brief sweep, and for a whole sweep every tenth
+            time. It waits on nothing.
+    */
+    void readingsDue() {
+        const auto now = std::chrono::steady_clock::now();
+        if (now < _readingsAt) {
+            return;
+        }
+        _readingsAt = now + std::chrono::seconds(1);
+        publishReadings();
+        _sensorCache.request(++_sweepsMade % 10U == 0U ? SensorSweep::Full : SensorSweep::Brief);
     }
 
     /*| frame: how long one sensor read may take at the first sweep of a run and still belong in
             the brief set, in milliseconds. That sweep runs beside a streaming drain, where a read
-            of ref_locked or tx_lo_locked waits behind the samples on the link or behind other
+            of ref_locked or lo_locked waits behind the samples on the link or behind other
             threads on a loaded host. A GPSDO's records take about 180 ms each and stay out.
         why: a name the timing drops stays out of every brief sweep of the run, and the lock
             readings are the ones a brief sweep exists for.
-        verified-by: sink.uhd-a-loaded-host-keeps-the-brief-sensors
     */
     static constexpr double kFirstSweepSensorLimitMs = 50.0;
 
@@ -785,7 +1144,6 @@ channels one send carries both, so a burst tag on either input marks the burst o
         why: timing the names is one read of every sensor, about 700 ms on an N210 with a GPSDO.
             Made in the start under the control mutex, it lengthened every transmit start and
             held a stop behind it, for readings a transmit caller may never ask for.
-        verified-by: sink.uhd-times-its-sensors-at-the-first-sweep
     */
     template <typename Usrp>
     bool sweepDeviceSensors(std::vector<SensorReading>& out, Usrp& usrp, SensorSweep sweepKind) const {
@@ -801,7 +1159,8 @@ channels one send carries both, so a burst tag on either input marks the burst o
             named = _sensorNamesTaken;
         }
         if (!named) {
-            names = sensorNamesOf(usrp, Direction::Transmit, "uhd::Sink", kFirstSweepSensorLimitMs, live, _channels.front());
+            names        = sensorNamesOf(usrp, Direction::Transmit, "uhd::Sink", kFirstSweepSensorLimitMs, live, _channels.front());
+            names.others = {std::next(_channels.begin()), _channels.end()};
             CtrlGuard guard(_ctrlMutex, _deviceUp, kStatusWait);
             if (!guard) {
                 return false;
@@ -815,14 +1174,23 @@ channels one send carries both, so a burst tag on either input marks the burst o
     // ---- lifecycle --------------------------------------------------------------------------
 
     // The address this block opens the device with, the settings folded into the selector.
-    ::uhd::device_addr_t openAddress() const { return ::uhd::device_addr_t(withDeviceArgs(device_parameter.value, master_clock_rate, Direction::Transmit, send_frame_size, num_send_frames, send_buff_size)); }
+    ::uhd::device_addr_t openAddress() const {
+        return ::uhd::device_addr_t(withDeviceArgs(settings.device_parameter.value, settings.master_clock_rate, Direction::Transmit, settings.send_frame_size, settings.num_send_frames, settings.send_buff_size));
+    }
 
     /*| contract: open the device, put it on the rate, the center, the gain, the connector and
             the filter the settings ask for, build the streamer and start the drain. A failure
-            releases the device and throws its reason.
+            releases the device and throws its reason. Each value the device took that differs
+            from the value set is published beside it, with the reason.
+        frame: core applies the values set while stopped on this thread before start(), and
+            start() reads the Settings member before the drain exists.
     */
     void start() {
-        std::ignore = hardwareTeardown();
+        const Settings& cfg = settings;
+        std::ignore         = hardwareTeardown();
+        streamStateIs(stream_state::kStarting); // ahead of each value put back
+        publishNotStated();
+        forgetOtherUnit();
         _stopping.store(false, std::memory_order_release);
         _counters.reset();
         _drainDead.store(false, std::memory_order_release);
@@ -831,7 +1199,6 @@ channels one send carries both, so a burst tag on either input marks the burst o
         _burstTagReported = false;
         _held.store(false, std::memory_order_release);
         _drainParked.store(false, std::memory_order_release);
-        _refLockWaitMs.store(0.0, std::memory_order_release);
         for (auto& acks : _burstAcksOn) {
             acks.store(0, std::memory_order_release);
         }
@@ -844,10 +1211,14 @@ channels one send carries both, so a burst tag on either input marks the burst o
             std::lock_guard lock(_ctrlMutex);
             // A fresh multi_usrp holds none of the previous device's state.
             _freqWrittenHz.reset();
+            _freqWrittenOthersHz.clear();
+            _appliedOthersRequestHz.clear();
             _loOffsetWrittenHz.reset();
             _rateWrittenHz.reset();
-            _gainWrittenDb.reset();
-            _bwWrittenHz.reset();
+            _gainsWritten.forget();
+            _bwWrittenHz.clear();
+            _bwEachHz.clear();
+            _bwAskedHz.clear();
             _antennaWritten.reset();
             _rateActualHz     = 0.0;
             _clockInForceHz   = 0.0;
@@ -862,11 +1233,11 @@ channels one send carries both, so a burst tag on either input marks the burst o
             publishSurfaceLocked();
             _sensorNames      = {};
             _sensorNamesTaken = false;
-            _wireFormat = validWireFormat(wire_format.value);
-            _askedRateHz = sample_rate.value;
+            _wireFormat = validWireFormat(cfg.wire_format.value);
+            _askedRateHz = cfg.sample_rate.value;
         }
 
-        if (const std::string why = startRefusal(sample_rate); !why.empty()) {
+        if (const std::string why = startRefusal(cfg.sample_rate); !why.empty()) {
             throwStartFailure("uhd::Sink", why);
         }
         if (const std::string why = takeChannelSetting(); !why.empty()) {
@@ -875,20 +1246,28 @@ channels one send carries both, so a burst tag on either input marks the burst o
 
         awaitReleases();
         try {
-            std::lock_guard lock(_ctrlMutex);
-            _usrp   = ::uhd::usrp::multi_usrp::make(openAddress());
-            _joined = heldElsewhere(*_usrp);
+            const TransportChoice transport = withB2xxTransport(Direction::Transmit, openAddress().to_string(), cfg.sample_rate.value, _wireFormat, _channels.size(), findUnitsFor);
+            // The address parsed for the open, so it parses for the keys read after it.
+            const ::uhd::device_addr_t address(transport.kwargs);
+            std::lock_guard            lock(_ctrlMutex);
+            _usrp             = ::uhd::usrp::multi_usrp::make(address);
+            _joined           = heldElsewhere(*_usrp);
+            _sendFramesAsked  = addressNumber(address, "num_send_frames");
+            _sendFramesByRule = transport.framesByRule;
+            _sendBuffAsked    = addressNumber(address, "send_buff_size");
+            _deviceHeldBytes  = deviceHeldBytesFor(address);
         } catch (const std::exception& e) {
             {
                 std::lock_guard lock(_ctrlMutex);
                 _usrp.reset();
             }
-            throwStartFailure("uhd::Sink", std::format("uhd make({}): {}", device_parameter.value, e.what()));
+            throwStartFailure("uhd::Sink", text::callFailed(std::format("multi_usrp::make {}", cfg.device_parameter.value), e.what()));
         }
 
         if (stopArrivedDuringOpen(this->state())) {
             std::lock_guard lock(_ctrlMutex);
             _usrp.reset();
+            streamStateIs(stream_state::kStopped);
             return;
         }
 
@@ -899,10 +1278,10 @@ channels one send carries both, so a burst tag on either input marks the burst o
                 return; // a stop took the handle between the state read and this mutex
             }
             applyReferenceSourcesLocked();
-            failure = applySubdevSpec(*_usrp, Direction::Transmit, subdev.value);
+            failure = applySubdevSpec(*_usrp, Direction::Transmit, cfg.subdev.value);
             try {
                 if (failure.empty()) {
-                    failure = channelsRefusal(channels.value, in2.isConnected(), "in2", _usrp->get_tx_num_channels()).value_or(std::string{});
+                    failure = channelsRefusal(cfg.channels.value, in2.isConnected(), "in2", _usrp->get_tx_num_channels()).value_or(std::string{});
                 }
                 if (failure.empty()) {
                     readTruthInto(*_usrp, _openTruth, _channels.front());
@@ -911,22 +1290,25 @@ channels one send carries both, so a burst tag on either input marks the burst o
                 /*| invariant: the device is released and the record cleared before the start
                         throws.
                 */
-                failure    = std::format("uhd read the transmit surface of {}: {}", device_parameter.value, e.what());
+                failure    = text::callFailed("control surface read", e.what());
                 _openTruth = {};
+            }
+            _loLockStated.store(failure.empty() && _openTruth.listsChannelSensor("lo_locked"), std::memory_order_release);
+            if (failure.empty()) {
+                publishSensors({}); // until the first sweep: unread for each channel of a list the frontend lists
             }
             publishSurfaceLocked();
             if (failure.empty()) {
                 takeClockInForceLocked();
                 std::string refusal;
-                failure = configureOpenDeviceLocked([this, &refusal](double hz) {
+                failure = configureOpenDeviceLocked(cfg, [this, &refusal](double hz) {
                     RateWrite written = writeRate(*_usrp, Direction::Transmit, hz, "uhd::Sink", _channels,
                                                   [this](std::size_t at, double r) { return _joined ? autoClockRefusalOf(*_usrp, _askedRateHz, r, Direction::Transmit, _channels, at) : std::string{}; });
                     refusal = written.refusal;
                     return written;
                 });
                 if (!refusal.empty()) {
-                    sample_rate = _askedRateHz; // the next start asks for the request again
-                    failure     = refusal;
+                    failure = refusal;
                 }
             }
         }
@@ -944,8 +1326,8 @@ channels one send carries both, so a burst tag on either input marks the burst o
                 nothing, or with the threads running, which the stop joins. The stop hands the
                 device to the releasing thread, and the next open waits for that release.
             trap: _startMutex is let go before the failure branch below, whose teardown takes it.
+                stateStreaming() takes it again for the start's last step.
             verified-by: sink.uhd-a-stop-ends-the-reference-wait
-            verified-by: sink.uhd-a-start-a-stop-ended-arms-nothing
         */
         {
             std::lock_guard               startLock(_startMutex);
@@ -957,16 +1339,54 @@ channels one send carries both, so a burst tag on either input marks the burst o
             if (usrp == nullptr) {
                 return; // a stop took the handle while the device was being configured
             }
-            _refLockWaitMs.store(waitForReference(*usrp, "uhd::Sink", kRefLockLimitMs, 25.0, [this] { return referenceWaitLive(); }).waitedMs, std::memory_order_release);
+            std::ignore = waitForReference(*usrp, "uhd::Sink", kRefLockLimitMs, 25.0, [this] { return referenceWaitLive(); });
             usrp.reset();
             failure = armAfterReferenceWait([this](const ::uhd::stream_args_t& args) -> ::uhd::tx_streamer::sptr { return _usrp == nullptr ? nullptr : _usrp->get_tx_stream(args); });
         }
         if (!failure.empty()) {
             std::ignore = hardwareTeardown();
-            sample_rate = _askedRateHz; // the next start asks for the request again
             throwStartFailure("uhd::Sink", failure);
         }
+        stateStreaming(cfg);
         offerControlProperties(*this);
+    }
+
+    /*| contract: a start's last step: publish what the open device took, the unit and the
+            readings, and write streaming, where the device is up and no stop arrived. A
+            start a stop ended writes nothing here: the stop's word stands.
+        invariant: the test and the writes run under _startMutex. A teardown raises _stopping
+            and then passes that mutex, so a stop either shows in the test or waits for the
+            write of streaming and writes the last word behind it. The order is the one the
+            reference wait keeps: _teardownMutex, then _startMutex, then _ctrlMutex.
+        why: a stop between the test and the write leaves streaming as the last word, over the
+            values the stop put back and a device handed to the releasing thread.
+    */
+    void stateStreaming(const Settings& cfg) {
+        std::lock_guard startLock(_startMutex);
+        if (!referenceWaitLive() || stopArrivedDuringOpen(this->state()) || !deviceUp()) {
+            return;
+        }
+        publishTakenAtOpen(cfg);
+        publishUnit();
+        publishReadings();
+        streamStateIs(stream_state::kStreaming);
+    }
+
+    /*| contract: state the rate and the tune the open device holds as the current_ readings,
+            and keep the unit's domain for the check. The filter the device settled on goes out
+            as current_bandwidth.
+    */
+    void publishTakenAtOpen(const Settings& cfg) {
+        std::lock_guard lock(_ctrlMutex);
+        _current.open();
+        stateCurrentLocked(cfg, false);
+        std::size_t channels = 0UZ;
+        try {
+            channels = _usrp == nullptr ? 0UZ : _usrp->get_tx_num_channels();
+        } catch (const std::exception&) { // the description then states the widest count
+        }
+        std::lock_guard probed(_probedMutex);
+        _probed = {.probed = true, .truth = _openTruth, .coverage = statedFrequencyRanges(_openTruth, _freqRanges), .rateHz = _rateActualHz, .channels = channels, .deviceParameter = cfg.device_parameter.value};
     }
 
     /*| contract: the start's steps behind the reference wait, the caller holding _startMutex:
@@ -985,7 +1405,6 @@ channels one send carries both, so a burst tag on either input marks the burst o
             the transport open, until the next start or the block's end.
         invariant: the asynchronous thread is started after the streamer and joined before it
             goes, so it never reads a streamer that has been released.
-        verified-by: sink.uhd-a-start-a-stop-ended-arms-nothing
     */
     template <typename MakeStream>
     std::string armAfterReferenceWait(MakeStream&& makeStream) {
@@ -1008,23 +1427,25 @@ channels one send carries both, so a burst tag on either input marks the burst o
             if (_usrp != nullptr && streamMovedClock(clock, masterClockOf(*_usrp))) {
                 // What a clock change resets on the converter, as the source states.
                 _freqWrittenHz.reset();
-                std::ignore = applyFrequencyLocked();
-                if (_bwWrittenHz.has_value()) {
-                    const double width = *_bwWrittenHz;
-                    _bwWrittenHz.reset();
-                    applyBandwidthLocked(width);
+                std::ignore = applyFrequencyLocked(settings.frequency.value, settings.frequency_correction, settings.lo_offset.value);
+                if (std::ranges::any_of(_bwWrittenHz, [](const std::optional<double>& w) { return w.has_value(); })) {
+                    std::vector<double> widths;
+                    for (std::size_t i = 0UZ; i < _bwWrittenHz.size(); ++i) {
+                        widths.push_back(_bwWrittenHz[i].value_or(_bwEachHz[i]));
+                    }
+                    std::ranges::fill(_bwWrittenHz, std::nullopt);
+                    std::ignore = applyBandwidthLocked(widths);
                 }
             }
             if (const std::string conflict = _usrp == nullptr ? std::string{} : runCheckLocked(); !conflict.empty()) {
                 return conflict;
             }
             _maxSendSamples  = _stream->get_max_num_samps();
-            _deviceHeldBytes = deviceHeldBytesFor(openAddress());
             takeQueueBoundLocked();
             want             = ringWantSamplesLocked();
             publishSendCapLocked();
         } catch (const std::exception& e) {
-            return std::format("uhd tx stream: {}", e.what());
+            return text::callFailed("get_tx_stream", e.what());
         }
         /*| invariant: the queue is sized outside _ctrlMutex. Neither thread that indexes it runs
                 yet, and the work call leaves the queue alone until deviceUp() rises below.
@@ -1033,16 +1454,20 @@ channels one send carries both, so a burst tag on either input marks the burst o
             resizeRing(_ring, want);
             resizeRing(_ring2, secondQueueSamples(want));
         } catch (const std::exception& e) {
-            return std::format("uhd tx queue of {} samples: {}", want, e.what());
+            return text::callFailed(std::format("transmit queue of {} samples", want), e.what());
         }
         _ringCapacity.store(_ring.buf.size(), std::memory_order_release);
-        _heldForRun = heldForRun(*this);
         _deviceUp.store(true, std::memory_order_release);
+        publishRadio(); // the open unit's description, before the sink's threads run
+        _readingsAt = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+        _sweepsMade = 0U;
+        _sensorCache.start(
+            this->name.value, [this](std::vector<SensorReading>& out, SensorSweep kind) { return sweepDevice(out, kind); }, [this](const std::vector<SensorReading>& held) { publishSensors(held); });
         _async.start([this] {
             nameStreamingThread("uhdtxev", this->name.value);
             asyncLoop();
         });
-        _drain.start([this, priority = thread_priority.value, processor = cpu.value] {
+        _drain.start([this, priority = settings.thread_priority.value, processor = settings.cpu.value] {
             nameStreamingThread("uhdtx", this->name.value);
             std::ignore = placeStreamingThread("uhd::Sink", "transmit", priority, processor);
             drainLoop();
@@ -1057,13 +1482,13 @@ channels one send carries both, so a burst tag on either input marks the burst o
         verified-by: uhd.device-settings-across-two-blocks
     */
     std::string runCheckLocked() {
-        const RunValues asked{.clockSource = clock_source.value, .timeSource = time_source.value, .masterClockHz = master_clock_rate.value, .rateHz = _askedRateHz};
+        const RunValues asked{.clockSource = settings.clock_source.value, .timeSource = settings.time_source.value, .masterClockHz = settings.master_clock_rate.value, .rateHz = _askedRateHz};
         const RunValues running = runValuesOf(*_usrp, Direction::Transmit, _channels.front());
         if (running.masterClockHz > 0.0) {
             _openTruth.mclkHz = running.masterClockHz;
             publishSurfaceLocked();
         }
-        std::string conflict = runConflict(asked, running, _joined, Direction::Transmit);
+        std::string conflict = runConflict(asked, running, _joined);
         if (const std::string line = automaticInForceLine(asked, running, "uhd::Sink"); conflict.empty() && !line.empty()) {
             std::fprintf(stderr, "%s\n", line.c_str());
         }
@@ -1083,7 +1508,26 @@ channels one send carries both, so a burst tag on either input marks the burst o
         return autoClockOverflow(_askedRateHz, hz, Direction::Transmit, _channels, autoClockRates(*_usrp));
     }
 
-    void stop() { std::ignore = hardwareTeardown(); }
+    /*| contract: release the device and state the stream stopped, or failed where the drain
+            gave up during this start, with the counts the run reached and each reading of the
+            stream not stated. A stop behind a failed start and a second stop publish the
+            same.
+        invariant: the state word is written ahead of the counts and of each not-stated value.
+            One get() of the word and the readings that reads streaming holds no value the stop
+            put back; a host that reads key by key reads the word again behind the readings. The
+            counts are final once stop() returns.
+        verified-by: sink.uhd-a-stop-reads-not-stated
+    */
+    void stop() {
+        std::ignore = hardwareTeardown();
+        if (_drainDead.load(std::memory_order_acquire)) {
+            streamStateIs(stream_state::kFailed, text::kStreamingStopped);
+        } else {
+            streamStateIs(stream_state::kStopped);
+        }
+        publishReadings();
+        publishNotStated();
+    }
 
     /*| contract: end the burst and stop sending, without giving up the device. The queue stays
             where it is, so a resume sends what was already handed over.
@@ -1153,6 +1597,7 @@ channels one send carries both, so a burst tag on either input marks the burst o
             endBurstAtStop(streamerSnapshot(), rateHz, wireFormat, heldBytes);
         }
         _deviceUp.store(false, std::memory_order_release);
+        _sensorCache.stop(); // a sweep in flight aborts at its next read
         _async.requestStop();
         _async.joinIfRunning();
         /*| invariant: a sensor sweep is waited out before the device is released, so the handle
@@ -1169,7 +1614,7 @@ channels one send carries both, so a burst tag on either input marks the burst o
         _maxSendSamples   = 0UZ;
         _deviceHeldBytes  = kDeviceHeldBytes;
         publishSurfaceLocked();
-        return hadDevice;
+        return hadDevice; // _probed stays, as on the source
     }
 
     /*| contract: a drain that has ended ends the block, the way a source's liveness check ends
@@ -1180,17 +1625,20 @@ channels one send carries both, so a burst tag on either input marks the burst o
             return {requestedWork, 0UZ, gr::work::Status::DONE};
         }
         if (_deviceUp.load(std::memory_order_acquire) && _drainDead.load(std::memory_order_acquire)) {
-            this->emitErrorMessage("work()", "the transmit stream stopped taking samples");
+            this->emitErrorMessage("work()", text::kStreamingStopped);
             this->requestStop();
             return {requestedWork, 0UZ, gr::work::Status::DONE};
         }
-        return gr::Block<Sink>::work(requestedWork);
+        const gr::work::Result result = gr::Block<Sink>::work(requestedWork);
+        _current.publishHeld(*this); // the apply inside ran the hook, also where no sample waited
+        return result;
     }
 
     /*| contract: stage what the ring has room for and consume exactly that. A full ring
             consumes nothing and reports it, so the scheduler offers the same samples again;
             nothing here waits on the device.
-        invariant: every sample goes through clipUnit before it reaches the ring. UHD's fc32 to
+        invariant: every sample goes through clipUnit before it reaches the ring, in its span
+            form. UHD's fc32 to
             sc16 conversion saturates on its SSE path and casts on its generic one, and a part
             past full scale cast into an integer format comes out with its sign turned over, so
             the bound is applied on this side rather than left to whichever path a build
@@ -1205,6 +1653,7 @@ channels one send carries both, so a burst tag on either input marks the burst o
             only one the block makes over the samples before send() reads the queue in place.
     */
     gr::work::Status processBulk(gr::InputSpanLike auto& input, gr::InputSpanLike auto& input2) noexcept {
+        _current.publishHeld(*this); // the work call's apply ran before this
         if (input2.isConnected) {
             return stageBulk(input, input2);
         }
@@ -1221,6 +1670,7 @@ channels one send carries both, so a burst tag on either input marks the burst o
             ((std::ignore = second.consume(second.size())), ...);
             return gr::work::Status::OK;
         }
+        readingsDue();
         const std::size_t want = std::min({input.size(), second.size()...});
         if (want == 0UZ) {
             return gr::work::Status::INSUFFICIENT_INPUT_ITEMS;
@@ -1301,7 +1751,7 @@ channels one send carries both, so a burst tag on either input marks the burst o
             share their sample indices, so a mark from either span applies to the send that
             carries both. A tag the span hands back at a negative index was read by an earlier
             call and is skipped.
-        verified-by: sink.uhd-a-burst-ends-at-its-tagged-sample
+        verified-by: sink.uhd-a-timed-burst-starts-at-its-time
         verified-by: sink.uhd-two-channels-send-together
     */
     void markBurstTags(std::size_t nStaged, gr::InputSpanLike auto&... spans) {
@@ -1337,7 +1787,7 @@ channels one send carries both, so a burst tag on either input marks the burst o
         if (const bool* endsBurst = value->get_if<bool>(); endsBurst != nullptr) {
             return *endsBurst;
         }
-        reportIgnoredBurstTag(kTxEob, streamIndex, "a bool");
+        reportIgnoredBurstTag(kTxEob, streamIndex, "bool");
         return false;
     }
 
@@ -1348,7 +1798,7 @@ channels one send carries both, so a burst tag on either input marks the burst o
         if (const gr::pmt::Value* value = detail::field(tagMap, kTxTime); value != nullptr) {
             mark.timeNs = deviceTimeNs<std::int64_t, std::uint64_t, std::int32_t, std::uint32_t, std::int16_t, std::uint16_t, std::int8_t, std::uint8_t>(*value);
             if (!mark.timeNs.has_value()) {
-                reportIgnoredBurstTag(kTxTime, streamIndex, "an integer from 0 to 2^63 - 1");
+                reportIgnoredBurstTag(kTxTime, streamIndex, "0 to 2^63 - 1");
             }
         }
         if (!mark.endsBurst && !mark.timeNs.has_value()) {
@@ -1402,7 +1852,7 @@ channels one send carries both, so a burst tag on either input marks the burst o
             return;
         }
         _burstTagReported = true;
-        this->emitMessage("processBulk()", {{"error", std::format("{} at sample {} is not {} and is ignored", key, streamIndex, expected)}});
+        this->emitMessage("processBulk()", {{"error", text::tagInvalid(key, streamIndex, expected)}});
     }
 
     /*| contract: clip and copy what the queue has room for out of the n samples at samples, ring
@@ -1415,48 +1865,167 @@ channels one send carries both, so a burst tag on either input marks the burst o
             published, so the drain reads both channels' samples behind one acquire of the head.
             The room is read once: the drain only frees room, so the first channel's write
             takes the whole count the second's took.
-        verified-by: sink.uhd-a-write-wakes-the-waiting-drain
         verified-by: sink.uhd-two-channels-send-together
     */
     std::size_t stage(const std::complex<float>* samples, std::size_t n, const std::complex<float>* second = nullptr) noexcept {
-        const auto clip = [](std::complex<float> s) { return clipUnit(s); };
+        const auto clip = [](std::span<const std::complex<float>> from, std::span<std::complex<float>> to) { clipUnit(from, to); };
         if (second != nullptr && _ring2.buf.size() == _ring.buf.size()) {
             n                       = std::min(n, ringRoom(_ring));
             const std::size_t pos   = _ring.head.load(std::memory_order_relaxed) & _ring.mask();
             const std::size_t first = std::min(n, _ring2.buf.size() - pos);
-            std::transform(second, second + first, _ring2.buf.data() + pos, clip);
-            std::transform(second + first, second + n, _ring2.buf.data(), clip);
+            clip({second, first}, {_ring2.buf.data() + pos, first});
+            clip({second + first, n - first}, {_ring2.buf.data(), n - first});
         }
-        const std::size_t take = writeWhatFitsWith(_ring, samples, n, clip);
+        const std::size_t take = writeWhatFitsInRuns(_ring, samples, n, clip);
         if (take > 0UZ) {
             wakeDrain();
         }
         return take;
     }
 
-    /*| contract: frequency, LO offset, gain and connector reach the device live. A write of a setting the
-            run holds fixed is refused, as refuseRunningWrites states.
+    /*| contract: frequency, frequency_correction, lo_offset, the gains, the connector and the
+            filter reach the device live, on the thread that applies the settings, the work
+            call's worker, under _ctrlMutex. The hook assigns what the device took: both gain
+            settings as the device reads them after any gain write, and the connector
+            chooseAntenna picks. A key the device refuses fails, once the
+            keys the batch wrote before it are written back from old and assigned their old
+            values, which get() then answers. No value is published here. A batch on a closed
+            device stands for the next start. The run keys carry gr::StoppedOnly.
+        contract: a frequency_correction change beside an empty frequency retunes the tune in
+            force with the new correction.
+        verified-by: sink.uhd-states-the-frequency-the-caller-asked-for
+        verified-by: sink.uhd-a-correction-retunes-a-running-sink-on-its-tune
     */
-    void settingsChanged(const gr::property_map& /*oldSettings*/, gr::property_map& newSettings, gr::property_map& /*forwardSettings*/) {
+    void applySettings(Settings& s, const Settings& old) {
         const ControlSurfaceCheck<Sink> surfaceCheck{*this}; // sends a moved surface once the body has let go of its locks
+        const HeldKept                  kept{*this, s};
+        const radio::OnReturn           readings{[this, &s] {
+            std::lock_guard lock(_ctrlMutex);
+            stateCurrentLocked(s, true);
+        }};
+        const bool atSetUp = !_hookSetUp;
+        _hookSetUp         = true;
+        const EmptyFrequencyKeepsTune<Settings> keepTune{s, old, atSetUp}; // an empty frequency takes the tune in force on every return
+        if (s.lo_offset->empty()) { // an empty per-channel list changes nothing, as on the source
+            s.lo_offset = old.lo_offset.value;
+        }
+        if (s.bandwidth->empty()) {
+            s.bandwidth = old.bandwidth.value;
+        }
         if (!_deviceUp.load(std::memory_order_acquire)) {
+            // As on the source: the values land on the unit last read under the same device_parameter.
+            std::lock_guard lock(_probedMutex);
+            if (_probed.probed && _probed.deviceParameter == s.device_parameter.value) {
+                landedOnUnit(s, {.probed = true, .truth = &_probed.truth, .coverage = _probed.coverage, .rateHz = _probed.rateHz, .channels = _probed.channels});
+            }
             return;
         }
-        if (_heldForRun.has_value()) {
-            refuseRunningWrites(*this, *_heldForRun, newSettings, "uhd::Sink");
-        }
+        // As in the source's hook, an applier finds a reset handle and writes nothing.
         std::lock_guard lock(_ctrlMutex);
-        if (_usrp == nullptr) {
-            return; // teardown resets the handle under this mutex
+        bool       tuned = false, gained = false, elements = false, connector = false, filter = false;
+        const auto failAfterWriteBack = [&](const auto& member, std::string_view why) {
+            std::string refused;
+            const auto  note = [&refused](std::string w) {
+                if (refused.empty()) {
+                    refused = std::move(w);
+                }
+            };
+            if (tuned) {
+                note(applyFrequencyLocked(old.frequency.value, old.frequency_correction, old.lo_offset.value));
+            }
+            if (gained) {
+                note(applyGainLocked(old.gains.value));
+            }
+            if (elements) {
+                note(applyElementGainsLocked(boundedElementGains(_openTruth, old.gain_elements.value)));
+            }
+            if (connector) {
+                note(applyAntennaLocked(old.output.value));
+            }
+            if (filter) {
+                note(applyBandwidthSettingLocked(old.bandwidth.value));
+            }
+            if (!refused.empty()) {
+                std::fprintf(stderr, "[uhd::Sink] the device refused a write-back after a failed setting (%s); it may hold a value of that batch\n", refused.c_str());
+            }
+            // the transmit settings now hold the values rewritten to the device from old
+            if (tuned) {
+                s.frequency            = old.frequency.value;
+                s.frequency_correction = old.frequency_correction.value;
+                s.lo_offset            = old.lo_offset.value;
+            }
+            if (gained || elements) {
+                s.gains         = old.gains.value;
+                s.gain_elements = old.gain_elements.value;
+            }
+            if (connector) {
+                s.output = old.output.value;
+            }
+            if (filter) {
+                s.bandwidth = old.bandwidth.value;
+            }
+            this->fail(member, why);
+        };
+        if (s.frequency.changed() || s.frequency_correction.changed() || s.lo_offset.changed()) {
+            // A correction beside an empty frequency retunes the tune in force.
+            const bool                retuneHeld = s.frequency->empty() && s.frequency_correction.changed() && _appliedRequestHz > 0.0;
+            const std::vector<double> want       = retuneHeld ? heldEachLocked() : s.frequency.value;
+            if (const std::string refusal = applyFrequencyLocked(want, s.frequency_correction, s.lo_offset.value); !refusal.empty()) {
+                if (s.frequency.changed() && !retuneHeld) {
+                    failAfterWriteBack(s.frequency, refusal);
+                } else if (s.lo_offset.changed()) {
+                    failAfterWriteBack(s.lo_offset, refusal);
+                } else {
+                    failAfterWriteBack(s.frequency_correction, refusal);
+                }
+                return;
+            }
+            tuned = true;
         }
-        if (newSettings.contains("frequency") || newSettings.contains("frequency_correction") || newSettings.contains("lo_offset")) {
-            std::ignore = applyFrequencyLocked();
+        if (s.gains.changed()) {
+            gained = true; // ahead of the writes: one refused on a later channel leaves the earlier ones to write back
+            if (const std::string refusal = applyGainLocked(s.gains.value); !refusal.empty()) {
+                failAfterWriteBack(s.gains, refusal);
+                return;
+            }
+            if (_gainsWritten.first.has_value() && !s.gains->empty()) {
+                s.gains = _gainsWritten.each();
+            }
         }
-        if (newSettings.contains("tx_gains")) {
-            applyGainLocked();
+        if (s.gain_elements.changed()) {
+            gr::property_map bounded = boundedElementGains(_openTruth, s.gain_elements.value);
+            elements                 = true; // as for the overall gain
+            if (const std::string refusal = applyElementGainsLocked(bounded); !refusal.empty()) {
+                failAfterWriteBack(s.gain_elements, refusal);
+                return;
+            }
+            s.gain_elements = std::move(bounded);
         }
-        if (newSettings.contains("tx_antennae")) {
-            applyAntennaLocked();
+        if (gained || elements) {
+            // As in the source's hook: both gain settings take the device's reading.
+            if (const std::optional<GainsHeld> held = gainsHeldLocked(s.gain_elements.value); held.has_value()) {
+                if (!s.gains->empty()) {
+                    s.gains = held->overall;
+                }
+                s.gain_elements = held->elements;
+            }
+        }
+        if (s.output.changed()) {
+            if (const std::string refusal = applyAntennaLocked(s.output.value); !refusal.empty()) {
+                failAfterWriteBack(s.output, refusal);
+                return;
+            }
+            connector = true;
+            if (_antennaWritten.has_value() && !s.output->empty()) {
+                s.output = *_antennaWritten;
+            }
+        }
+        if (s.bandwidth.changed()) {
+            if (const std::string refusal = applyBandwidthSettingLocked(s.bandwidth.value); !refusal.empty()) {
+                failAfterWriteBack(s.bandwidth, refusal);
+                return;
+            }
+            filter = true;
         }
     }
 
@@ -1465,7 +2034,6 @@ channels one send carries both, so a burst tag on either input marks the burst o
             tests for it under the control mutex the teardown resets it under, because a start
             reads the lifecycle state before it takes that mutex and a stop can land between
             the two.
-        verified-by: sink.uhd-a-stop-that-took-the-handle-calls-no-library
     */
 
     /*| contract: put the device on the reference and the timing selection the settings name,
@@ -1477,7 +2045,7 @@ channels one send carries both, so a burst tag on either input marks the burst o
         if (_usrp == nullptr || _joined) {
             return;
         }
-        applyReferenceSources(*_usrp, clock_source.value, time_source.value, "uhd::Sink");
+        applyReferenceSources(*_usrp, settings.clock_source.value, settings.time_source.value, "uhd::Sink");
     }
 
     /*| contract: put the open device on what the settings ask for, in the order a start owes it:
@@ -1494,10 +2062,14 @@ channels one send carries both, so a burst tag on either input marks the burst o
         why: a transmitter that cannot reach the frequency asked for transmits nothing. Left to
             finish, the start arms a burst at whatever the previous program left the
             synthesizer on, while the status line states a frequency the radio is not on.
+        why: a unit that holds one LO and one filter for the direction cannot take a frequency,
+            lo_offset or bandwidth list whose entries differ, as differingEntriesRefusal()
+            states. No unit takes a frequency or a width outside the ranges UHD states, as
+            heldValuesRefusal() states.
         verified-by: sink.uhd-a-start-configures-the-rate-first
     */
     template <typename WriteRate>
-    std::string configureOpenDeviceLocked(WriteRate&& write) {
+    std::string configureOpenDeviceLocked(const Settings& cfg, WriteRate&& write) {
         _bwMinHz = _openTruth.bwMinHz;
         _bwMaxHz = _openTruth.bwMaxHz;
         /*| why: the width the device came up with, so a frontend whose filter is fixed in the
@@ -1511,36 +2083,47 @@ channels one send carries both, so a burst tag on either input marks the burst o
                 the only body that fills this. */
         _freqRanges = _openTruth.freqRanges;
         takeClockInForceLocked();
-        const double asked = sample_rate;
         if (!applyRateWith(write)) {
-            sample_rate = asked;
-            return "uhd: the sample rate was refused";
+            return text::callFailed("set_tx_rate");
         }
-        applyAntennaLocked();
-        if (!applyFrequencyLocked()) {
-            return "uhd: the center frequency was refused";
+        if (holdsOneFrontendPerDirection(_openTruth)) {
+            for (const auto& refusal : {differingEntriesRefusal("frequency", cfg.frequency.value, _openTruth), differingEntriesRefusal("lo_offset", cfg.lo_offset.value, _openTruth),
+                     differingEntriesRefusal("bandwidth", cfg.bandwidth.value, _openTruth)}) {
+                if (refusal.has_value()) {
+                    return *refusal;
+                }
+            }
         }
-        applyGainLocked();
-        return {};
+        if (const auto refusal = heldValuesRefusal(cfg.frequency.value, cfg.frequency_correction.value, cfg.lo_offset.value, cfg.bandwidth.value, _rateActualHz, _openTruth, _freqRanges); refusal.has_value()) {
+            return *refusal;
+        }
+        if (const std::string refusal = applyAntennaLocked(cfg.output.value); !refusal.empty()) {
+            return refusal;
+        }
+        if (const std::string refusal = applyFrequencyLocked(cfg.frequency.value, cfg.frequency_correction, cfg.lo_offset.value); !refusal.empty()) {
+            return refusal;
+        }
+        if (const std::string refusal = applyGainLocked(cfg.gains.value); !refusal.empty()) {
+            return refusal;
+        }
+        if (const std::string refusal = applyElementGainsLocked(boundedElementGains(_openTruth, cfg.gain_elements.value)); !refusal.empty()) {
+            return refusal;
+        }
+        return std::ranges::any_of(cfg.bandwidth.value, [](double hz) { return hz > 0.0; }) ? applyBandwidthSettingLocked(cfg.bandwidth.value) : std::string{};
     }
 
     /*| contract: write the rate rateToWrite chooses for the request through write, which answers
             what the write left on the device, and behind it the analog filter the rate asks
-            for, and state the rate the device holds in sample_rate. False where the device
-            refused the write, which leaves the setting on the rate the device still holds. A
-            rate already in force is not written again. Called by the start before the streamer
+            for; the rate the device holds is the rate in force, which start() publishes. False
+            where the device refused the write. A rate already in force is not written again. Called by the start before the streamer
             exists, which sizes the queue for the rate once the streamer states its maximum
             send.
         verified-by: sink.uhd-a-start-configures-the-rate-first
     */
     template <typename WriteRate>
     bool applyRateWith(WriteRate&& write) {
-        const double asked = sample_rate;
-        const double want  = rateToWrite(asked);
+        const double want = rateToWrite(settings.sample_rate);
         if (!(want > 0.0) || want == _rateActualHz || !writeNeeded(_rateWrittenHz, want)) {
-            if (_rateActualHz > 0.0) {
-                sample_rate = _rateActualHz; // the rate in force, not the request a replay carried
-            }
             refreshFreqRangesLocked();
             return true;
         }
@@ -1552,16 +2135,13 @@ channels one send carries both, so a burst tag on either input marks the burst o
             _rateActualHz = written.heldHz;
             publishSurfaceLocked();
             publishSendCapLocked();
-            if (std::abs(written.heldHz - asked) > 0.5) {
-                sample_rate = written.heldHz;
-            }
         }
         /*| invariant: the transmit filter follows the rate the way the receive filter follows the
                 sample rate, so a burst leaves through a filter its own width rather than through
                 whatever the device came up with.
         */
         if (filterFollowsRate(written, _bwMinHz, _bwMaxHz)) {
-            applyBandwidthLocked(offsetBandwidthFor(_rateActualHz, boundedLoOffsetHz(lo_offset, _rateActualHz), _bwMinHz, _bwMaxHz));
+            std::ignore        = applyBandwidthLocked(filterWidthsLocked(_bwAskedHz, settings.lo_offset.value));
             _filterFollowsRate = true;
         }
         refreshFreqRangesLocked();
@@ -1596,7 +2176,7 @@ channels one send carries both, so a burst tag on either input marks the burst o
     */
     void takeQueueBoundLocked() { _queueBound = queueBoundOfSettings(); }
 
-    QueueBound queueBoundOfSettings() const { return {.seconds = queue_duration, .maxBytes = queue_max_bytes / static_cast<double>(std::max(_channels.size(), 1UZ))}; }
+    QueueBound queueBoundOfSettings() const { return {.seconds = settings.queue_duration, .maxBytes = settings.queue_max_bytes / static_cast<double>(std::max(_channels.size(), 1UZ))}; }
 
     // The queue capacity the rate the current request snaps to asks for, in samples. Zero
     // where the control mutex stays busy past the status readers' deadline.
@@ -1605,7 +2185,7 @@ channels one send carries both, so a burst tag on either input marks the burst o
         if (!guard) {
             return 0UZ;
         }
-        return ringSamplesFor(rateToWrite(sample_rate), ringFloorSamples(_maxSendSamples), queueBoundOfSettings());
+        return ringSamplesFor(rateToWrite(settings.sample_rate), ringFloorSamples(_maxSendSamples), queueBoundOfSettings());
     }
 
     // The second channel's queue capacity beside a first of samples: the same with two
@@ -1615,18 +2195,67 @@ channels one send carries both, so a burst tag on either input marks the burst o
     // Publish the send cap of the rate in force for the drain. The caller holds _ctrlMutex.
     void publishSendCapLocked() { _sendCapSamples.store(sendCapSamples(_rateActualHz, _maxSendSamples), std::memory_order_release); }
 
-    // The shared filter write on this block's device. The caller holds _ctrlMutex.
-    void applyBandwidthLocked(double hz) {
-        if (_usrp != nullptr) {
-            applyBandwidth(*_usrp, Direction::Transmit, hz, _bwWrittenHz, _bwCurHz, "uhd::Sink", _channels);
-            publishSurfaceLocked();
+    /*| contract: as the source's applyBandwidthLocked, in the transmit direction: widths[i] to
+            channel i, each read back, the first into _bwCurHz. It answers whether any write was
+            made. The caller holds _ctrlMutex.
+    */
+    bool applyBandwidthLocked(std::span<const double> widths) {
+        if (_usrp == nullptr || widths.empty()) {
+            return false;
         }
+        _bwWrittenHz.resize(_channels.size());
+        _bwEachHz.resize(_channels.size(), 0.0);
+        bool wrote = false;
+        for (std::size_t i = 0UZ; i < _channels.size(); ++i) {
+            const std::optional<double> before = _bwWrittenHz[i];
+            applyBandwidth(*_usrp, Direction::Transmit, entryFor(widths, i), _bwWrittenHz[i], _bwEachHz[i], "uhd::Sink", std::span<const std::size_t>(&_channels[i], 1UZ));
+            wrote = wrote || _bwWrittenHz[i] != before;
+        }
+        if (wrote && _channels.size() > 1UZ) {
+            for (std::size_t i = 0UZ; i < _channels.size(); ++i) {
+                try {
+                    _bwEachHz[i] = _usrp->get_tx_bandwidth(_channels[i]);
+                } catch (const std::exception&) { // the width read at its own write stands
+                }
+            }
+            if (std::ranges::adjacent_find(widths, std::ranges::not_equal_to{}) != widths.end()) {
+                std::ranges::fill(_bwWrittenHz, std::nullopt);
+            }
+        }
+        _bwCurHz = _bwEachHz.empty() ? 0.0 : _bwEachHz.front();
+        publishSurfaceLocked();
+        return wrote;
     }
 
-    // The shared coverage re-read on this block's device. The caller holds _ctrlMutex.
+    /*| contract: as the source's filterWidthsLocked, from the offsets given, each bounded by
+            the rate. The caller holds _ctrlMutex.
+    */
+    std::vector<double> filterWidthsLocked(std::span<const double> asked, std::span<const double> offsets) const {
+        std::vector<double> widths;
+        for (std::size_t i = 0UZ; i < std::max<std::size_t>(_channels.size(), 1UZ); ++i) {
+            const double hz     = asked.empty() ? 0.0 : entryFor(asked, i);
+            const double offset = offsets.empty() ? 0.0 : boundedLoOffsetHz(entryFor(offsets, i), _rateActualHz);
+            widths.push_back(hz > 0.0 ? hz : offsetBandwidthFor(_rateActualHz, offset, _bwMinHz, _bwMaxHz));
+        }
+        return widths;
+    }
+
+    // The offsets last written, one per listed channel, zero before any. The caller holds _ctrlMutex.
+    std::vector<double> offsetsWrittenLocked() const { return _loOffsetWrittenHz.value_or(std::vector<double>(std::max<std::size_t>(_channels.size(), 1UZ), 0.0)); }
+
+    /*| contract: the transmit coverage re-read on this block's device. On a running block the
+            coverage the check tests follows it, as on the source. The
+            caller holds _ctrlMutex.
+    */
     void refreshFreqRangesLocked() {
         if (_usrp != nullptr) {
             refreshFreqRanges(*_usrp, Direction::Transmit, _freqRanges, "uhd::Sink", _channels.front());
+            if (_deviceUp.load(std::memory_order_acquire)) {
+                std::lock_guard probed(_probedMutex);
+                if (_probed.probed) {
+                    _probed.coverage = statedFrequencyRanges(_probed.truth, _freqRanges);
+                }
+            }
         }
     }
 
@@ -1640,136 +2269,176 @@ channels one send carries both, so a burst tag on either input marks the burst o
         if (!_filterFollowsRate) {
             return;
         }
-        const auto before = _bwWrittenHz;
-        applyBandwidthLocked(offsetBandwidthFor(_rateActualHz, _loOffsetWrittenHz.value_or(0.0), _bwMinHz, _bwMaxHz));
-        if (_bwWrittenHz != before) {
+        if (applyBandwidthLocked(filterWidthsLocked(_bwAskedHz, offsetsWrittenLocked()))) {
             refreshFreqRangesLocked(); // the coverage moves with the filter
         }
     }
 
-    /*| contract: tune the synthesizer where the settings and the correction in force say,
-            under lo_offset bounded by the rate in force. False where the request is outside
-            the coverage the device states, the frontend the offset moves is outside the
-            frontend's own coverage, or the device refused the write, which leaves the tuner
-            where it is. A write sets the filter for the offset, as filterFollowsOffsetLocked
-            states.
-        invariant: the request this block states is written once, from the read-back carried out
-            of the correction, and a replay of a value already in force leaves it where the
-            write that put it there left it. Written from the raw request as well, the settings
-            replay shortly after the start would put that request back over the read-back, and
-            describe() and tunedRfHz() would state two different numbers for one tune within a
-            run.
-        contract: the center the tuner reached goes back into the frequency setting, so a
-            refused request does not leave the setting naming a center the radio is not on.
+    /*| contract: tune the synthesizer to the request given, under the correction given and the
+            LO offset given bounded by the rate in force, and answer the refusal, or an empty
+            string. The coverage the device states refuses a request outside it, and a frontend
+            the offset moves outside the frontend's own coverage; the device refuses a write it
+            throws on. A refusal leaves the tuner where it is. A write sets the filter for the
+            offset, as filterFollowsOffsetLocked states. The caller holds _ctrlMutex.
+        invariant: the request this block states is the read-back carried out of the
+            correction, kept in _appliedRequestHz, which the hook assigns and start() publishes.
+            A replay of a value already in force writes nothing.
         verified-by: sink.uhd-states-the-frequency-the-caller-asked-for
         verified-by: sink.uhd-tunes-with-the-lo-offset
     */
-    bool applyFrequencyLocked() {
-        if (frequency->empty()) {
-            return false;
+    std::string applyFrequencyLocked(const std::vector<double>& frequency, double ppm, std::span<const double> loOffsetHz) {
+        if (frequency.empty()) {
+            return {};
         }
-        const double request = frequency->front();
-        const double offset  = boundedLoOffsetHz(lo_offset, _rateActualHz);
-        const auto   f       = tuneFrequencyFor(request, frequency_correction, _freqRanges, offset, _openTruth.frontendRanges);
-        if (!f) {
-            std::fprintf(stderr, "[uhd::Sink] %.0f Hz with an LO offset of %.0f Hz is outside this radio's transmit coverage; the tuner stays where it is\n", request, offset);
-            forwardTunedFrequencyLocked();
-            return false;
+        std::vector<double> each, offsets;
+        for (std::size_t i = 0UZ; i < std::max<std::size_t>(_channels.size(), 1UZ); ++i) {
+            const double request = entryFor(frequency, i);
+            const double offset  = loOffsetHz.empty() ? offsetsWrittenLocked().at(std::min(i, offsetsWrittenLocked().size() - 1UZ)) : boundedLoOffsetHz(entryFor(loOffsetHz, i), _rateActualHz);
+            const auto   f       = tuneFrequencyFor(request, ppm, _freqRanges, offset, _openTruth.frontendRanges);
+            if (!f) {
+                return coverageRefusal(request, _freqRanges, offset);
+            }
+            each.push_back(*f);
+            offsets.push_back(offset);
         }
+        const std::vector<double> others(each.begin() + 1, each.end());
         // A frontend never given an offset holds none. An offset of zero then asks for no write of its own.
-        if (writeNeeded(_freqWrittenHz, *f) || _loOffsetWrittenHz.value_or(0.0) != offset) {
+        if (writeNeeded(_freqWrittenHz, each.front()) || offsetsWrittenLocked() != offsets || _freqWrittenOthersHz != others) {
             if (_usrp == nullptr) {
-                return false;
+                return {};
             }
             try {
-                // An offset of zero tunes without one, and UHD places the frontend.
-                const auto tune = offset == 0.0 ? ::uhd::tune_request_t(*f) : ::uhd::tune_request_t(*f, offset);
-                for (const std::size_t ch : _channels) {
-                    _usrp->set_tx_freq(tune, ch);
+                for (std::size_t i = 0UZ; i < _channels.size(); ++i) {
+                    // An offset of zero tunes without one, and UHD places the frontend.
+                    const auto tune = offsets[i] == 0.0 ? ::uhd::tune_request_t(each[i]) : ::uhd::tune_request_t(each[i], offsets[i]);
+                    _usrp->set_tx_freq(tune, _channels[i]);
                 }
-                _freqWrittenHz     = *f;
-                _loOffsetWrittenHz = offset;
+                _freqWrittenHz       = each.front();
+                _freqWrittenOthersHz = others;
+                _loOffsetWrittenHz   = offsets;
                 // The read-back carried back into the frame the caller asks in.
                 _appliedFreqHz    = _usrp->get_tx_freq(_channels.front());
-                _appliedRequestHz = tunedFrequencyFrom(_appliedFreqHz, frequency_correction);
+                _appliedRequestHz = tunedFrequencyFrom(_appliedFreqHz, ppm);
+                _appliedOthersRequestHz.clear();
+                for (std::size_t i = 1UZ; i < _channels.size(); ++i) {
+                    _appliedOthersRequestHz.push_back(tunedFrequencyFrom(_usrp->get_tx_freq(_channels[i]), ppm));
+                }
                 filterFollowsOffsetLocked();
             } catch (const std::exception& e) {
-                std::fprintf(stderr, "[uhd::Sink] set_tx_freq(%.0f) failed: %s (continuing)\n", *f, e.what());
-                return false;
+                return text::callFailed("set_tx_freq", e.what());
             }
         }
-        forwardTunedFrequencyLocked();
-        return true;
+        return {};
     }
 
-    /*| contract: write the center the tuner reached back into the frequency setting, in the
-            caller's own frame. A block that has reached no center yet leaves the setting where
-            the caller staged it, having no answer to write. The caller holds _ctrlMutex and
-            runs on the block's own worker thread, which is the one thread the settings
-            machinery rewrites that member on.
-        why: a request outside the coverage is refused and the tuner stays where it is, so a
-            setting left naming that request states a center the radio is not on for the rest
-            of the run, and a caller drawing its frequency axis from the setting rather than
-            from the reader is wrong from there. The peer source writes the same answer back.
-        frame: the member is the block's own and the framework's parameter map is a copy of it
-            taken twice in each settings sweep, before the block's settings hook and after it.
-            The tune a settings change makes runs inside that hook, so the map carries its
-            write-back at the end of the same sweep; the tune a start makes runs outside a
-            sweep, and its write-back waits for the next one. tunedRfHz() carries either at
-            once.
-        verified-by: sink.uhd-states-the-frequency-the-caller-asked-for
+    /*| contract: the frequency each listed channel holds in the frame the caller asks in, in
+            the order of the channels setting, as frequency states it. The caller holds
+            _ctrlMutex.
     */
-    void forwardTunedFrequencyLocked() {
-        if (_appliedRequestHz > 0.0) {
-            frequency = std::vector<double>{_appliedRequestHz};
-        }
+    std::vector<double> heldEachLocked() const {
+        std::vector<double> held{_appliedRequestHz};
+        held.insert(held.end(), _appliedOthersRequestHz.begin(), _appliedOthersRequestHz.end());
+        return held;
     }
 
-    /*| contract: bound the overall gain by the range the open device states and write a gain
-            the bound moved back into tx_gains, as the peer source does with rx_gains.
+    /*| contract: bound each overall gain asked for, one per listed channel, by the range the
+            open device states and write it to its channel as writeOverallGains does, and
+            answer the refusal, or an empty string. The gains written are the ones the hook
+            assigns where no device read follows.
         verified-by: controls.uhd-a-bounded-gain-is-written-back
     */
-    void applyGainLocked() {
-        if (tx_gains->empty()) {
-            return;
+    std::string applyGainLocked(const std::vector<double>& gains) {
+        if (gains.empty()) {
+            return {};
         }
-        const double want = boundedGainFor(_openTruth, "", tx_gains->front(), "uhd::Sink");
-        if (!(want == tx_gains->front())) {
-            tx_gains = std::vector<double>{want};
+        std::vector<double> each;
+        for (std::size_t i = 0UZ; i < std::max<std::size_t>(_channels.size(), 1UZ); ++i) {
+            each.push_back(boundedGainFor(_openTruth, "", entryFor(gains, i), "uhd::Sink"));
         }
-        if (_usrp == nullptr || !writeNeeded(_gainWrittenDb, want)) {
-            return;
+        if (_usrp == nullptr) {
+            _gainsWritten.hold(each);
+            return {};
         }
-        try {
-            for (const std::size_t ch : _channels) {
-                _usrp->set_tx_gain(want, ch); // overall gain, UHD distributes it across the elements
-            }
-            _gainWrittenDb = want;
-            _actualGainDb  = _usrp->get_tx_gain(_channels.front());
-        } catch (const std::exception& e) {
-            std::fprintf(stderr, "[uhd::Sink] set_tx_gain(%.1f) failed: %s (continuing)\n", want, e.what());
+        if (_gainsWritten.holds(each)) {
+            return {};
         }
+        if (std::string refusal = writeOverallGains(*_usrp, Direction::Transmit, _channels, each, _gainsWritten); !refusal.empty()) {
+            return refusal;
+        }
+        return readActualGainLocked();
     }
 
-    /*| contract: put each listed channel on the connector antennaPerChannel gives it from
-            tx_antennae, as chooseAntenna picks it from that channel's own list. The first
-            channel's connector is the one the block states.
-    */
-    void applyAntennaLocked() {
-        if (_usrp == nullptr) {
-            return;
+    // The overall gain the first channel holds, for the description. The caller holds _ctrlMutex.
+    std::string readActualGainLocked() {
+        try {
+            _actualGainDb = _usrp->get_tx_gain(_channels.front());
+        } catch (const std::exception& e) {
+            return text::callFailed("get_tx_gain", e.what());
         }
-        const auto               wants = antennaPerChannel(tx_antennae.value, _channels.size());
+        return {};
+    }
+
+    /*| contract: as the source's gainsHeldLocked, in the transmit direction, the automatic loop
+            aside. The caller holds _ctrlMutex.
+        verified-by: controls.uhd-both-gain-settings-are-read-after-a-gain-write
+    */
+    std::optional<GainsHeld> gainsHeldLocked(const gr::property_map& elements) {
+        if (_usrp == nullptr || _channels.empty()) {
+            return std::nullopt;
+        }
+        return gainsHeldEach(*_usrp, Direction::Transmit, _channels, _openTruth, elements);
+    }
+
+    // The element gains a per-channel map asks for, each entry bounded by its element's range, as on the source.
+    static gr::property_map boundedElementGains(const DeviceTruth& t, const gr::property_map& asked) {
+        gr::property_map bounded = asked;
+        for (auto& [element, value] : bounded) {
+            if (std::optional<std::vector<double>> list = numbersIn(value); list.has_value() && gainElementNamed(t, std::string(element), "uhd::Sink")) {
+                for (double& dB : *list) {
+                    dB = boundedGainFor(t, std::string(element), dB, "uhd::Sink");
+                }
+                value = std::move(*list);
+            }
+        }
+        return bounded;
+    }
+
+    /*| contract: write each element gain of a bounded per-channel map to its listed channel as
+            writeElementGains does, and answer the refusal, or an empty string. The caller
+            holds _ctrlMutex.
+    */
+    std::string applyElementGainsLocked(const gr::property_map& elements) {
+        if (_usrp == nullptr || elements.empty()) {
+            return {};
+        }
+        for (std::size_t i = 0UZ; i < _channels.size(); ++i) {
+            if (std::string refusal = writeElementGains(*_usrp, Direction::Transmit, std::span<const std::size_t>(&_channels[i], 1UZ), elementGainsAt(elements, i), _gainsWritten); !refusal.empty()) {
+                return refusal;
+            }
+        }
+        return readActualGainLocked();
+    }
+
+    /*| contract: put each listed channel on the connector antennaPerChannel gives it from the
+            names given, as chooseAntenna picks it from that channel's own list, and answer the
+            refusal, or an empty string. The first channel's connector is the one the block
+            states, and the picks are the connectors in force.
+    */
+    std::string applyAntennaLocked(const std::vector<std::string>& names) {
+        if (_usrp == nullptr) {
+            return {};
+        }
+        const auto               wants = antennaPerChannel(names, _channels.size());
         std::vector<std::string> picks;
         try {
             for (std::size_t i = 0UZ; i < _channels.size(); ++i) {
                 picks.push_back(chooseAntenna(_usrp->get_tx_antennas(_channels[i]), wants[i]));
             }
         } catch (const std::exception&) { // a frontend with one connector and no list
-            return;
+            return {};
         }
         if (std::ranges::any_of(picks, &std::string::empty) || !writeNeeded(_antennaWritten, picks)) {
-            return;
+            return {};
         }
         try {
             for (std::size_t i = 0UZ; i < _channels.size(); ++i) {
@@ -1778,149 +2447,147 @@ channels one send carries both, so a burst tag on either input marks the burst o
             _antennaWritten = picks;
             _actualAntenna  = _usrp->get_tx_antenna(_channels.front());
         } catch (const std::exception& e) {
-            std::fprintf(stderr, "[uhd::Sink] set_tx_antenna(%s): %s (continuing)\n", picks.front().c_str(), e.what());
-        }
-    }
-
-    // ---- the writable control surface -------------------------------------------------------
-
-    /*| contract: whether setControl writes this id at a device stating this truth. It answers
-            true for exactly the ids describeControls states for that device other than
-            SAMPLE_RATE and FREQUENCY, which the control property stages as settings, so a caller
-            drawing the surface can write every part of it and nothing the surface leaves out.
-        trap: the answer is derived from the surface rather than listed beside it. A model with
-            one connector states no ANTENNA control and a frontend whose filter range has equal
-            ends states no BANDWIDTH — a WBX states 40 MHz to 40 MHz — and setControl refuses
-            both. An answer naming the two whatever the device states offers a caller a fixed
-            filter as a slider with nothing at the other end.
-        verified-by: sink.uhd-every-control-it-describes-it-writes
-    */
-    static bool controlIsWritable(const DeviceTruth& t, const std::string& id) {
-        const TruthContext ctx{.deviceParams = {}, .sampleRate = 0.0, .centerFreq = 0.0};
-        const auto         surface = describeControls(t, ctx);
-        return id != kSampleRateControl && id != kFrequencyControl && std::ranges::any_of(surface, [&id](const ControlDesc& c) { return c.id == id; });
-    }
-
-    /*| contract: write one gain element at the device, bounded by the range that element
-            states. False for an element the open device does not name, which is named on
-            standard error beside the names it gives, or for an element write the device
-            refused. The overall gain, the empty name, is bounded by the overall range, which
-            UHD distributes across the elements itself, and goes through tx_gains as
-            settingForControl states for the connector: true once the setting is staged, the
-            value reaching the device at the next work call's settings sweep, after the resume
-            on a paused graph, and a refusal there named on standard error alone.
-        why: a caller that wants one element at a particular value writes it here rather than
-            through tx_gains.
-        verified-by: sink.uhd-a-control-writes-through-its-setting
-    */
-    bool setElementGain(const std::string& element, double dB) {
-        gr::property_map through;
-        {
-            CtrlGuard guard(_ctrlMutex, _deviceUp);
-            if (!guard) {
-                return false;
-            }
-            if (!element.empty()) {
-                return setElementGainLocked(element, dB);
-            }
-            through = {{"tx_gains", std::vector<double>{boundedGainFor(_openTruth, "", dB, "uhd::Sink")}}};
-        }
-        stageThrough(through);
-        return true;
-    }
-
-    /*| contract: the setting a control writes through, with the value it writes, for a control
-            this block also carries as a setting: ANTENNA as tx_antennae, the connector the index
-            names. Empty for a control written at the device directly, and for an index past the
-            device's list.
-        why: a control and a setting that name one thing are two writers. A control that wrote
-            the device alone left the setting where it was, and the next settings sweep carrying
-            it, the replay after a start among them, put the setting's value back.
-        verified-by: sink.uhd-a-control-writes-through-its-setting
-    */
-    static gr::property_map settingForControl(const DeviceTruth& t, const std::string& id, double bounded) {
-        if (id == "ANTENNA") {
-            const auto index = static_cast<std::size_t>(std::lround(bounded));
-            if (index < t.antennas.size()) {
-                return {{"tx_antennae", std::vector<std::string>{t.antennas[index]}}};
-            }
+            return text::callFailed("set_tx_antenna", e.what());
         }
         return {};
     }
 
-    /*| contract: stage a control's setting for the next settings sweep, which writes the device.
-        trap: called with the control mutex free. The settings sweep runs this block's settings
-            hook, which takes the control mutex, inside the settings machinery's own lock, so a
-            stage made under the control mutex takes the two in the opposite order.
+    /*| contract: write the analog filter width each listed channel's entry asks for, inside the
+            range the unit states, or with zero put that channel's filter back on the rate and
+            its LO offset in force. It answers the refusal, or an empty string: a width on a
+            fixed filter, one outside the range, one the device refused. The caller holds
+            _ctrlMutex.
     */
-    void stageThrough(const gr::property_map& through) { std::ignore = this->settings().setStaged(through); }
-
-    /*| contract: write one control, with the value brought inside the domain the surface states
-            for the device that is open. An id the device does not carry, or one the surface does
-            not state, is refused rather than written. ANTENNA goes through tx_antennae, as
-            settingForControl states: true once the setting is staged, the connector reaching
-            the device at the next work call's settings sweep, after the resume on a paused
-            graph, and a refusal there named on standard error alone. Every other id is written
-            at the device, and false names a write the device refused.
-        invariant: every value reaching a UHD call here has been through boundedControlValue, so
-            a request past the frontend's range reaches the device bounded rather than coerced,
-            and a connector index past the device's list is refused.
-        verified-by: sink.uhd-every-control-it-describes-it-writes
-    */
-    bool setControl(const std::string& id, double value) {
-        gr::property_map through;
-        {
-            CtrlGuard guard(_ctrlMutex, _deviceUp);
-            if (!guard || !controlIsWritable(_openTruth, id)) {
-                return false;
+    std::string applyBandwidthSettingLocked(std::span<const double> asked) {
+        if (_usrp == nullptr || asked.empty()) {
+            return {};
+        }
+        for (const double hz : asked) {
+            if (hz > 0.0 && !(_bwMaxHz > _bwMinHz)) {
+                return text::notSupported(std::format("fixed at {:.0f} Hz", _bwCurHz));
             }
-            const TruthContext ctx{.deviceParams = {}, .sampleRate = _rateActualHz, .centerFreq = 0.0};
-            const auto         bounded = boundedControlValue(describeControls(_openTruth, ctx, _bwCurHz), id, value, "uhd::Sink");
-            if (!bounded.has_value()) {
-                return false; // an id the surface does not state, or an index past the device's list
-            }
-            const double want = *bounded;
-            through           = settingForControl(_openTruth, id, want);
-            if (through.empty()) {
-                if (_usrp == nullptr || id == "ANTENNA") {
-                    return false;
-                }
-                if (id == "BANDWIDTH") {
-                    applyBandwidthLocked(want * 1e6); // the descriptor states MHz
-                    refreshFreqRangesLocked();        // the coverage moves with the filter
-                    _filterFollowsRate = false;
-                    return _bwCurHz > 0.0;
-                }
-                return setElementGainLocked(id, want);
+            if (hz > 0.0 && (hz < _bwMinHz || hz > _bwMaxHz)) {
+                return text::zeroOrOutOfRange(hz, _bwMinHz, _bwMaxHz, "Hz");
             }
         }
-        stageThrough(through);
-        return true;
+        if (!(_bwMaxHz > _bwMinHz)) {
+            return {};
+        }
+        _bwAskedHz.assign(asked.begin(), asked.end());
+        std::ignore = applyBandwidthLocked(filterWidthsLocked(_bwAskedHz, offsetsWrittenLocked()));
+        if (std::ranges::any_of(_bwEachHz, [](double hz) { return !(hz > 0.0); })) {
+            return text::callFailed("set_tx_bandwidth");
+        }
+        refreshFreqRangesLocked(); // the coverage moves with the filter
+        _filterFollowsRate = true;
+        return {};
     }
 
-    // The caller holds _ctrlMutex and re-tested liveness under it.
-    bool setElementGainLocked(const std::string& element, double dB) {
-        if (_usrp == nullptr || !gainElementNamed(_openTruth, element, "uhd::Sink")) {
-            return false;
+    /*| contract: the source's check over the sink's keys: a gain that
+            is not a finite number, an element the unit does not name, a correction past
+            1000 ppm, a bandwidth or an LO offset that is not a finite number, a channel list of
+            none or of three or one listing a channel twice, a wire format the family does not
+            name, and a gains or output list that holds entries but not one per listed channel.
+            On a read unit that holds one LO and one filter for the direction,
+            directionListRefusal() refuses a frequency, lo_offset or bandwidth list the batch
+            changes, and on any other perChannelRefusal(). Against the unit read it refuses,
+            each only where the batch changes that value from _heldSettings, an element the unit does
+            not name, a connector it does not list, a frequency the transmit coverage at the
+            rate in force does not reach, a width the filter does not take and what
+            stoppedOnlyRefusal() refuses; the start tests every value it holds. The unit is the
+            last one an open read, kept past a stop; before the first read and under a
+            device_parameter other than the one it was read under no unit's domain is tested,
+            and chooseAntenna picks TX/RX or the first connector in place of a name the unit
+            does not list.
+        verified-by: sink.uhd-the-check-refuses-what-the-unit-does-not-take,
+            sink.uhd-a-held-value-is-tested-only-where-a-call-changes-it
+    */
+    std::optional<gr::Refused> checkSettings(const Settings& s) const {
+        if (std::ranges::any_of(s.gains.value, [](double dB) { return !std::isfinite(dB); })) {
+            return gr::Refused(s.gains, text::kNotFinite);
         }
-        const double bounded = boundedGainFor(_openTruth, element, dB, "uhd::Sink");
-        try {
-            for (const std::size_t ch : _channels) {
-                if (element.empty()) {
-                    _usrp->set_tx_gain(bounded, ch);
-                } else {
-                    _usrp->set_tx_gain(bounded, element, ch);
+        if (const auto refusal = elementListsRefusal(s.gain_elements.value, s.channels->size()); refusal.has_value()) {
+            return gr::Refused(s.gain_elements, *refusal);
+        }
+        if (!std::isfinite(s.frequency_correction.value) || std::abs(s.frequency_correction.value) > kMaxCorrectionPpm) {
+            return gr::Refused(s.frequency_correction, text::ppmOutOfRange(s.frequency_correction.value, kMaxCorrectionPpm));
+        }
+        for (const double hz : s.bandwidth.value) {
+            if (!std::isfinite(hz) || hz < 0.0) {
+                return gr::Refused(s.bandwidth, std::isfinite(hz) ? text::outOfRange(std::format("{} Hz", text::number(hz)), "0 or above") : std::string(text::kNotFinite));
+            }
+        }
+        if (std::ranges::any_of(s.lo_offset.value, [](double hz) { return !std::isfinite(hz); })) {
+            return gr::Refused(s.lo_offset, text::kNotFinite);
+        }
+        if (const auto refusal = channelsRefusal(s.channels.value, false, "in2"); refusal.has_value()) {
+            return gr::Refused(s.channels, *refusal);
+        }
+        if (const auto refusal = widestRefusal(s); refusal.has_value()) {
+            return refusal;
+        }
+        if (std::ranges::find(wireFormats(), s.wire_format.value) == wireFormats().end()) {
+            return gr::Refused(s.wire_format, text::invalid("wire format", s.wire_format.value, text::join(wireFormats())));
+        }
+        if (const auto refusal = perChannelRefusal(s.gains->size(), s.channels->size()); refusal.has_value()) {
+            return gr::Refused(s.gains, *refusal);
+        }
+        if (const auto refusal = perChannelRefusal(s.output->size(), s.channels->size()); refusal.has_value()) {
+            return gr::Refused(s.output, *refusal);
+        }
+        std::lock_guard lock(_probedMutex);
+        const bool read = _probed.probed && _probed.deviceParameter == s.device_parameter.value;
+        // As Source::frontendListsRefusal, for the LO and the filter.
+        const bool oneFrontend = read && holdsOneFrontendPerDirection(_probed.truth);
+        const auto listRefusal = [&](const auto& asked, const auto& held) {
+            return oneFrontend ? (asked.value != held.value ? directionListRefusal(asked.value, _probed.truth) : std::nullopt) : perChannelRefusal(asked->size(), s.channels->size());
+        };
+        if (const auto refusal = listRefusal(s.frequency, _heldSettings.frequency); refusal.has_value()) {
+            return gr::Refused(s.frequency, *refusal);
+        }
+        if (const auto refusal = listRefusal(s.lo_offset, _heldSettings.lo_offset); refusal.has_value()) {
+            return gr::Refused(s.lo_offset, *refusal);
+        }
+        if (const auto refusal = listRefusal(s.bandwidth, _heldSettings.bandwidth); refusal.has_value()) {
+            return gr::Refused(s.bandwidth, *refusal);
+        }
+        if (!read) {
+            return std::nullopt; // no unit read, or one read under another device_parameter
+        }
+        const DeviceTruth& t = _probed.truth;
+        if (s.gain_elements.value != _heldSettings.gain_elements.value) {
+            for (const auto& [element, value] : s.gain_elements.value) {
+                if (std::ranges::none_of(t.gains, [&element](const DeviceTruth::GainElement& g) { return std::string_view(g.name) == std::string_view(element); })) {
+                    return gr::Refused(s.gain_elements, text::invalidGainElement(std::string_view(element), gainElementNames(t)));
                 }
             }
-            if (element.empty()) {
-                _gainWrittenDb = bounded;
-            }
-            _actualGainDb = _usrp->get_tx_gain(_channels.front());
-        } catch (const std::exception& e) {
-            std::fprintf(stderr, "[uhd::Sink] set_tx_gain(%s, %.1f): %s (continuing)\n", element.c_str(), dB, e.what());
-            return false;
         }
-        return true;
+        for (const std::string& name : s.output.value != _heldSettings.output.value ? s.output.value : std::vector<std::string>{}) {
+            if (const auto refusal = connectorRefusal(t.antennas, name); refusal.has_value()) {
+                return gr::Refused(s.output, *refusal);
+            }
+        }
+        for (const double hz : s.bandwidth.value != _heldSettings.bandwidth.value ? s.bandwidth.value : std::vector<double>{}) {
+            if (hz > 0.0 && !(t.bwMaxHz > t.bwMinHz)) {
+                return gr::Refused(s.bandwidth, text::notSupported(std::format("fixed at {:.0f} Hz", t.bwCurHz)));
+            }
+            if (hz > 0.0 && (hz < t.bwMinHz || hz > t.bwMaxHz)) {
+                return gr::Refused(s.bandwidth, text::zeroOrOutOfRange(hz, t.bwMinHz, t.bwMaxHz, "Hz"));
+            }
+        }
+        if (const auto refusal = stoppedOnlyRefusal(s, _heldSettings, _probed.truth, _probed.channels); refusal.has_value()) {
+            return refusal;
+        }
+        if (!_probed.coverage.empty() && (s.frequency.value != _heldSettings.frequency.value || s.lo_offset.value != _heldSettings.lo_offset.value)) {
+            for (std::size_t i = 0UZ; i < s.frequency->size(); ++i) {
+                const double hz     = s.frequency.value[i];
+                const double offset = s.lo_offset->empty() ? 0.0 : boundedLoOffsetHz(entryFor(s.lo_offset.value, i), _probed.rateHz);
+                if (const auto refusal = frontendRefusal(hz, s.frequency_correction.value, offset, _probed.coverage); refusal.has_value()) {
+                    return gr::Refused(s.frequency, *refusal);
+                }
+            }
+        }
+        return std::nullopt;
     }
 
     // ---- the burst and the drain ------------------------------------------------------------
@@ -1938,7 +2605,6 @@ channels one send carries both, so a burst tag on either input marks the burst o
             the pause lasts, and a stop then joins behind the attempt in flight. The timeout
             is kSendTimeoutS, read from the argument every send here carries; no case drives a
             device that stops consuming.
-        verified-by: sink.uhd-a-parked-drain-ends-the-burst-once
     */
     static bool endBurstOnThisPass(bool alreadyParked) { return !alreadyParked; }
 
@@ -2032,7 +2698,8 @@ channels one send carries both, so a burst tag on either input marks the burst o
             in force, with the margin and the floor every play-out here carries.
         why: the device acknowledges once the last sample has left the radio, so the wait is
             the time the samples it holds take to reach the air: about a second for an N210's
-            SRAM at 250 kS/s in sc16, and a few milliseconds past the margin at 61.44 MS/s.
+            SRAM at 250 kS/s in sc16, and 21 ms past the margin for a B2xx on the rule's frames
+            at 61.44 MS/s.
         verified-by: sink.uhd-a-stop-waits-for-the-burst-acknowledgment
     */
     static std::chrono::milliseconds burstAckBoundMs(double rateHz, std::string_view wireFormat, std::size_t heldBytes = kDeviceHeldBytes) {
@@ -2110,7 +2777,6 @@ channels one send carries both, so a burst tag on either input marks the burst o
             the span. The drain's CPU time stayed at 4.0 to 4.2 ms per million samples either
             way, which is UHD's conversion and transport.
         verified-by: sink.uhd-a-send-takes-the-span-up-to-the-cap
-        verified-by: sink.uhd-a-write-wakes-the-waiting-drain
     */
     void drainLoop() {
         const ::uhd::tx_streamer::sptr stream = streamerSnapshot();
@@ -2163,7 +2829,6 @@ channels one send carries both, so a burst tag on either input marks the burst o
     /*| contract: the send that starts at the ring index tail and takes at most n samples. It
             ends at a burst's last sample and carries end_of_burst there. It stops short of a
             timed sample, and a send that starts at one carries that sample's time.
-        verified-by: sink.uhd-two-bursts-in-one-buffer-end-at-their-own-samples
         verified-by: sink.uhd-a-timed-burst-starts-at-its-time
     */
     BurstSend nextBurstSend(std::size_t tail, std::size_t n) {
@@ -2307,7 +2972,7 @@ channels one send carries both, so a burst tag on either input marks the burst o
 
     /*| contract: take one message off channel, waiting up to timeoutS, and count it. False where
             none arrived; a throw from the channel reaches the caller.
-        verified-by: sink.uhd-counts-the-burst-acknowledgment
+        verified-by: sink.uhd-counts-transmit-events-by-bit
     */
     template <typename Channel>
     bool takeAsyncMessage(Channel& channel, double timeoutS) {
@@ -2340,5 +3005,7 @@ channels one send carries both, so a burst tag on either input marks the burst o
         }
     }
 };
+
+inline std::string Sink::closedRadio() { return description::render(Sink::descriptionFor(ProbedDomain{})); }
 
 } // namespace capture::uhd

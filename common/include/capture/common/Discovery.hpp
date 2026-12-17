@@ -38,7 +38,7 @@ namespace capture {
 /*| role: one attached device as its family lists it.
     frame: device is the selector a block's device_parameter takes, and label the family's
         own name for the unit. receive and transmit say which blocks of the family the call was
-        given, since every family lists the same units for both directions.
+        given and asked for, since every family lists the same units for both directions.
 */
 struct DeviceListing {
     std::string family;
@@ -50,14 +50,27 @@ struct DeviceListing {
     bool operator==(const DeviceListing&) const = default;
 };
 
-/*| role: one family a program compiled in, and the directions it holds blocks for.
+/*| role: one family a program compiled in, the directions it holds blocks for, and whether
+        its listing opens a unit to name it, as its blocks' kListingOpens states.
 */
 struct CompiledFamily {
     std::string family;
     bool        receive  = false;
     bool        transmit = false;
+    bool        opens    = false;
 
     bool operator==(const CompiledFamily&) const = default;
+};
+
+/*| role: which families a listing asks. family names one family by its word, and empty asks
+        every family. receive and transmit ask the families that hold a source and a sink. A
+        family whose listing opens a unit is asked only with allowOpen.
+*/
+struct ListingRequest {
+    std::string family    = {};
+    bool        receive   = true;
+    bool        transmit  = true;
+    bool        allowOpen = false;
 };
 
 /*| role: the blocks of one family as one type. A device directory's Discovery.hpp states its
@@ -89,7 +102,7 @@ std::vector<CompiledFamily> listFamilies() {
         const std::string family = TBlock::kDevice;
         auto              it     = std::ranges::find(out, family, &CompiledFamily::family);
         if (it == out.end()) {
-            out.push_back({.family = family});
+            out.push_back({.family = family, .opens = TBlock::kListingOpens});
             it = out.end() - 1;
         }
         (detail::TransmitBlock<TBlock> ? it->transmit : it->receive) = true;
@@ -98,17 +111,24 @@ std::vector<CompiledFamily> listFamilies() {
     return out;
 }
 
-/*| contract: every device the given families list, one entry per unit and family, in the
-        order the families were given and each family's own order within it. A family's
-        listing is taken once however many of its blocks were given. A family whose listing
-        throws lists nothing, and the others still answer.
+/*| contract: every device the families the request asks list, one entry per unit and family,
+        in the order the families were given and each family's own order within it. A family is
+        asked where the request names it or names none, where it holds a block of a direction
+        the request asks, and, where its listing opens a unit, where the request allows that.
+        A family's listing is taken once however many of its blocks were given. A family whose
+        listing throws lists nothing, and the others still answer.
+    verified-by: discovery.lists-and-probes-the-surface-a-block-states
 */
 template <typename... Blocks>
-std::vector<DeviceListing> listDevices() {
+std::vector<DeviceListing> listDevices(const ListingRequest& request = {}) {
     std::vector<DeviceListing> out;
     std::vector<std::string>   listed;
     [[maybe_unused]] const auto one = [&]<typename TBlock>() {
         const std::string family = TBlock::kDevice;
+        const bool        asked  = detail::TransmitBlock<TBlock> ? request.transmit : request.receive;
+        if (!asked || (!request.family.empty() && request.family != family) || (TBlock::kListingOpens && !request.allowOpen)) {
+            return;
+        }
         if (std::ranges::find(listed, family) == listed.end()) {
             listed.push_back(family);
             try {
@@ -149,7 +169,7 @@ std::expected<std::vector<ControlDesc>, std::string> probeControls(std::string_v
             if (TBlock::probeTruth(ctx.deviceParams, ctx.sampleRate, truth)) {
                 answer = TBlock::describeControls(truth, ctx);
             } else {
-                answer = std::unexpected(std::format("{}: the probe could not open the device '{}'", family, ctx.deviceParams));
+                answer = std::unexpected(std::format("{}: probe failed ({})", family, ctx.deviceParams));
             }
         } else {
             answer = TBlock::describeControls(ctx);
@@ -157,7 +177,7 @@ std::expected<std::vector<ControlDesc>, std::string> probeControls(std::string_v
     };
     (one.template operator()<Blocks>(), ...);
     if (!answer.has_value()) {
-        return std::unexpected(std::format("{}: no {} of that family is compiled in", family, transmit ? "sink" : "source"));
+        return std::unexpected(std::format("{}: {} not supported", family, transmit ? "sink" : "source"));
     }
     return *answer;
 }

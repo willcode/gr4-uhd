@@ -27,14 +27,19 @@
 namespace capture::discovery {
 
 /*| contract: the families the library was built with, each with the directions it carries
-        blocks for. No device is asked.
+        blocks for and whether its listing opens a unit. No device is asked.
 */
 std::vector<CompiledFamily> families();
 
-/*| contract: every device the library's families list, as listDevices gives it over their
-        blocks.
+/*| contract: every device the library's families that the request asks list, as listDevices
+        gives it over their blocks.
     trap: a family's listing enumerates its bus or its network, and a network listing can
         broadcast on every interface the vendor library reaches.
+*/
+std::vector<DeviceListing> listDevices(const ListingRequest& request);
+
+/*| contract: listDevices(ListingRequest{}): every family that opens no unit to list, in both
+        directions. A family whose listing opens a unit lists nothing here.
 */
 std::vector<DeviceListing> listDevices();
 

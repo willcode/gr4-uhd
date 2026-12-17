@@ -15,11 +15,14 @@
 
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdio>
 #include <deque>
 #include <functional>
+#include <initializer_list>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <source_location>
@@ -34,8 +37,7 @@
         naming and placement, the streaming and control threads, and the teardown and control
         guards.
     contract: every applier a settings change reaches skips a write of the value it last
-        wrote. Each applier sees each staged value at least twice, before the start and again
-        once the stream runs.
+        wrote, since a batch can carry a value in force again.
     trap: a rate write that reaches a streaming device can stop its sample clock until the
         device is reset.
 */
@@ -58,7 +60,6 @@ constexpr double referenceScale(double ppm) {
         the request divided by that factor and the radio ends on the frequency asked for.
     why: the exact form. The first-order form is off by the request times the square of the
         fraction, 60 Hz at 6 GHz and 100 ppm, against a tuning resolution of about 50 Hz.
-    verified-by: tune.a-fast-reference-tunes-low
 */
 constexpr double correctedTuneHz(double requestHz, double ppm) { return requestHz / referenceScale(ppm); }
 
@@ -97,8 +98,6 @@ void noteOutputAtStart(Block& blk) {
     trap: a source whose output reaches nothing never ends its publish by itself: the edge
         fills once and the streaming thread retries while the device sheds. Each source calls
         this from its work() override, behind its own lifecycle test.
-    verified-by: the device source's own case ending an-unconnected-output-ends-the-block,
-        which also reads the source's droppedTags()
     verified-by: publish.a-block-kept-when-nothing-reads-it-is-not-ended
     verified-by: publish.an-ordinary-end-from-the-consumer-names-no-fault
 */
@@ -108,7 +107,7 @@ bool stopWhenOutputIsUnconnected(Block& blk) {
         return false;
     }
     if (!blk._outputState.connectedAtStart.load(std::memory_order_acquire)) {
-        blk.emitErrorMessage("work()", "the output port is connected to nothing");
+        blk.emitErrorMessage("work()", "output port not connected");
     }
     blk.requestStop();
     return true;
@@ -126,10 +125,9 @@ struct StartFailure : gr::exception {
 /*| contract: end a start that cannot proceed. The reason goes to standard error under the
         block's tag, and a StartFailure carrying it leaves start(). The run then fails with the
         reason.
-    invariant: the caller has released whatever its start opened. A block whose start threw is
-        never given stop().
+    invariant: the caller has released whatever its start opened, or its stop() does. Core
+        runs the block's stop() once behind a start that threw.
     verified-by: start.a-failed-source-start-ends-the-run
-    verified-by: start.a-failed-sink-start-ends-the-run
 */
 [[noreturn]] inline void throwStartFailure(std::string_view tag, std::string_view reason, std::source_location where = std::source_location::current()) {
     std::fprintf(stderr, "[%.*s] the start failed: %.*s\n", static_cast<int>(tag.size()), tag.data(), static_cast<int>(reason.size()), reason.data());
@@ -138,11 +136,18 @@ struct StartFailure : gr::exception {
 
 /*| contract: carry the port's own count of refused tags into the block's copy. Called on the
         publishing thread after each tag the block publishes, which is the one thread that moves
-        the port's count.
+        the port's count. A block that states droppedTagsMoved(count) is told each time the
+        count moves, on that thread, so it can report the count as a Status value.
 */
 template <typename Block>
 void noteDroppedTags(Block& blk) {
-    blk._outputState.droppedTags.store(blk.out.nTagsDropped, std::memory_order_relaxed);
+    const std::size_t count = blk.out.nTagsDropped;
+    const std::size_t was   = blk._outputState.droppedTags.exchange(count, std::memory_order_relaxed);
+    if constexpr (requires { blk.droppedTagsMoved(count); }) {
+        if (count != was) {
+            blk.droppedTagsMoved(count);
+        }
+    }
 }
 
 /*| contract: the tags this block's output port refused since the graph was built, as of the
@@ -152,11 +157,136 @@ void noteDroppedTags(Block& blk) {
         each carry a marker fills it.
     frame: the reading is the block's atomic copy, because the port's own counter is a plain
         integer only the publishing thread may read.
-    verified-by: publish.the-lost-marker-count-is-read-from-the-block
 */
 template <typename Block>
 std::size_t droppedTagCount(const Block& blk) {
     return blk._outputState.droppedTags.load(std::memory_order_relaxed);
+}
+
+/*| contract: the distance in hertz within which a reading of a rate, a tune or an LO offset
+        holds the value set. The reading always carries the device's own figure, and carries
+        its reason only where that figure lies further than this from the value set.
+    why: a device lands a rate or a tune on its own grid, a fraction of a hertz from the
+        request, and a tuner that takes whole hertz rounds by up to half of one. A program
+        builds nothing on so small a difference, and a reason for it would tell it nothing.
+*/
+inline constexpr double kReadingToleranceHz = 0.5;
+
+// Whether a device figure in hertz holds the value set, within kReadingToleranceHz.
+inline bool holdsAsSet(double heldHz, double setHz) { return std::abs(heldHz - setHz) <= kReadingToleranceHz; }
+
+/*| role: the readings current_<key> of a block, each the value its device holds for the
+        setting key while the block runs, with the reason where the device holds another value
+        than the one set.
+    contract: state() publishes a reading at once, from any thread of the block but its
+        settings hook: a start that opened the device, a device callback, a control thread.
+        hold() keeps a reading the settings hook wrote the device for, and publishHeld()
+        publishes what the hook kept on the first thread of the block outside the hook. Each
+        publishes a reading only where its value or its reason differs from the one last
+        published, through the block's currentIs(key, value, reason). open() at a start, after
+        the open, lets readings out; close(), at the entry of a start and at a stop, drops
+        what the hook kept, publishes each reading's not-stated value and lets no reading out
+        until the next open().
+    why: core refuses a publish from the settings hook and of a setting key, and a start or
+        another thread cannot assign a setting. A setting therefore keeps the value set, and
+        a Status value states what the device holds.
+    trap: a reading the hook wrote reaches a host after the apply returns, when a thread of
+        the block calls publishHeld(): a host that reads it in the microseconds between the
+        return of set() and that call reads the value before the batch.
+*/
+class CurrentValues {
+    struct Entry {
+        gr::pmt::Value value;
+        std::string    reason;
+    };
+    std::mutex                               _mutex; // serializes the maps and each publish, so the last publish holds the last value
+    std::map<std::string, Entry, std::less<>> _published;
+    std::map<std::string, Entry, std::less<>> _held;
+    std::atomic<bool>                        _pending{false};
+    bool                                     _open = false;
+
+    template <typename TBlock>
+    void out(TBlock& blk, std::string_view key, Entry entry) {
+        const auto it = _published.find(key);
+        if (it != _published.end() && it->second.value == entry.value && it->second.reason == entry.reason) {
+            return;
+        }
+        blk.currentIs(key, entry.value, entry.reason);
+        _published.insert_or_assign(std::string(key), std::move(entry));
+    }
+
+public:
+    template <typename TBlock>
+    void state(TBlock& blk, std::string_view key, gr::pmt::Value value, std::string_view reason = {}) {
+        std::lock_guard lock(_mutex);
+        if (!_open) {
+            return;
+        }
+        if (const auto it = _held.find(key); it != _held.end()) {
+            _held.erase(it);
+        }
+        out(blk, key, Entry{std::move(value), std::string(reason)});
+    }
+
+    void hold(std::string_view key, gr::pmt::Value value, std::string_view reason = {}) {
+        std::lock_guard lock(_mutex);
+        if (!_open) {
+            return;
+        }
+        _held.insert_or_assign(std::string(key), Entry{std::move(value), std::string(reason)});
+        _pending.store(true, std::memory_order_release);
+    }
+
+    template <typename TBlock>
+    void publishHeld(TBlock& blk) {
+        if (!_pending.load(std::memory_order_acquire)) {
+            return;
+        }
+        std::lock_guard lock(_mutex);
+        _pending.store(false, std::memory_order_relaxed);
+        for (auto& [key, entry] : _held) {
+            out(blk, key, std::move(entry));
+        }
+        _held.clear();
+    }
+
+    // hold() from the settings hook, state() from any other thread.
+    template <typename TBlock>
+    void report(TBlock& blk, bool fromHook, std::string_view key, gr::pmt::Value value, std::string_view reason = {}) {
+        if (fromHook) {
+            hold(key, std::move(value), reason);
+        } else {
+            state(blk, key, std::move(value), reason);
+        }
+    }
+
+    void open() {
+        std::lock_guard lock(_mutex);
+        _open = true;
+    }
+
+    template <typename TBlock>
+    void close(TBlock& blk, std::initializer_list<std::pair<std::string_view, gr::pmt::Value>> notStated) {
+        std::lock_guard lock(_mutex);
+        _open = false;
+        _held.clear();
+        _pending.store(false, std::memory_order_relaxed);
+        _published.clear();
+        for (const auto& [key, value] : notStated) {
+            blk.currentIs(key, value, {});
+        }
+    }
+};
+
+/*| contract: apply the block's pending settings on the calling thread, then publish the
+        readings the hook kept. A block that holds no CurrentValues member applies alone.
+*/
+template <typename TBlock>
+void applyChangedSettingsAndReadings(TBlock& blk) {
+    blk.applyChangedSettings();
+    if constexpr (requires { blk._current.publishHeld(blk); }) {
+        blk._current.publishHeld(blk);
+    }
 }
 
 /*| contract: name the calling streaming thread <tag>:<blockName>.
@@ -190,6 +320,30 @@ inline capture::threading::Placement placeStreamingThread(std::string_view block
     return placed;
 }
 
+/*| contract: a stop's first step in a block whose start holds startMutex through its last
+        steps: raise stopping, then wait for a start that holds the mutex to let it go. It
+        returns holding nothing.
+    why: a start that tested for a stop and found none goes on to write streaming and to start
+        its threads. A stop that runs beside those steps releases the unit under them and
+        leaves the start's streaming as the last word on a released unit.
+*/
+inline void passStartInItsLastSteps(std::atomic<bool>& stopping, std::mutex& startMutex) {
+    stopping.store(true, std::memory_order_release);
+    std::lock_guard pass(startMutex);
+}
+
+/*| contract: whether a stop arrived inside a start: the block's stop() raised stopping, or the
+        block has left its active states and is not merely initialized. A start asks under
+        its start mutex.
+    frame: the lifecycle state answers for a stop whose stop() ran inside the start ahead of
+        its lowering of the flag: core writes REQUESTED_STOP or ERROR ahead of the hook. The
+        initialized state is excluded for a start() called on a block no lifecycle moved to
+        RUNNING.
+*/
+inline bool stopArrivedInStart(const std::atomic<bool>& stopping, gr::lifecycle::State state) {
+    return stopping.load(std::memory_order_acquire) || (!gr::lifecycle::isActive(state) && state != gr::lifecycle::State::INITIALISED);
+}
+
 /*| role: a block's streaming thread, stopped and joined when the member is destroyed.
     contract: the block's stop() joins it on the ordinary path. The destructor joins it where a
         stop raced a slow start and the block's stop() hook never ran.
@@ -208,7 +362,6 @@ struct ConsumerThread {
             asked to stop and joined first, and the stop flag is clear before body can read it.
         trap: body catches what it throws. An exception that leaves a thread body ends the
             process.
-        verified-by: consumerthread.a-start-replaces-the-thread-it-holds
     */
     template <typename Body>
     void start(Body&& body) {

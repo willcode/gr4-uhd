@@ -2,7 +2,7 @@
 # capture/common — the two device block families
 
 The files in `common/include/capture/common/` are device-neutral and their names stay in the namespace `capture`.
-`Env.hpp` and `Threading.hpp` are the two utilities the device tiers lean on.
+`Threading.hpp` names and places the calling thread.
 `Ring.hpp` holds the drop-newest ring both directions stage samples in, every helper that
 reads or replaces one, the allocator its storage takes and the doorbell a consumer waits on;
 it depends on nothing. `Device.hpp` holds the parts a block needs
@@ -14,11 +14,10 @@ it — and every source carries `Device.hpp` through it while every sink include
 directly. `Sink.hpp`
 holds the transmit vocabulary: the clip, the queue sizing and its bound, and the counters. `ControlDesc.hpp`
 states the control descriptor both families answer with, the SAMPLE_RATE, FREQUENCY and
-GAIN_MODE descriptors among them, the ids and words of the stream-state and analog-bandwidth
-readings, the device-string reader and the coverage test, and it depends
+GAIN_MODE descriptors among them, the ids of the stream-state and loss readings and the words of the stream state, the device-string reader and the coverage test, and it depends
 on nothing, so a consumer drawing a control surface takes that header alone. `Properties.hpp`
-holds the four message properties every block answers, controls, control, sensors and devices,
-and the property maps a descriptor, a reading and a listing travel in;
+holds the two message properties every block answers, controls and devices, and the property
+maps a descriptor and a listing travel in;
 `Device.hpp` carries it, so every block has it. `Discovery.hpp` lists the attached devices of
 every family a program passes in and probes one of them for its surface, from each family's
 own static calls; it depends on `ControlDesc.hpp` alone, and `Properties.hpp` takes it for the
@@ -43,11 +42,11 @@ function that lists the units, each label and selector unchanged. An inline vari
 family's namespace holds the registration, so the library registers once however many of its
 units include the header. The registration stands under `CAPTURE_DEVICE_LISTINGS`, which the
 configure defines where a probe of the core's registry compiles and links, and the installed
-interface target carries the definition as well. Against a core without the registry a block
-library registers its blocks alone. `gr::PluginLoader::listDevices()` then lists the units of
+interface target carries the definition as well. `gr::PluginLoader::listDevices()` then lists the units of
 every family a program loaded, and leaves out, and names with the reason, a family whose
-listing opens a unit unless the call allows it. Each
-source and sink declares its labels through `gr::block::describe()`: its `kDevice` word as
+listing opens a unit unless the call allows it. Where the core offers
+`gr::block::describe()`, which GNU Radio 4 main does not, each source and sink declares its
+labels through it: its `kDevice` word as
 its family with one sentence naming the library, `role/source` or `role/sink`, one `holds`
 word, and the medium it ingests or emits. A block that opens a hardware unit holds `device`,
 and a block that opens a sound server's stream holds `ipc`. A receiver ingests `rf`, a
@@ -60,7 +59,9 @@ does. The declaration and its include stand under `CAPTURE_BLOCK_LABELS`, which 
 defines where a probe of the core's `describe()` compiles, so a block builds without labels
 against a core without that header or with its earlier form under the same name. The
 installed interface target carries the definition as well.
-`support/Labels.hpp` pins each block's labels in its family's cases.
+libcapture's `capture.attributes` case checks each block's declaration in the source.
+`support/Labels.hpp` reads a block's labels through the core, in the family cases that assert
+them.
 
 ## The source family
 
@@ -71,7 +72,7 @@ the control surface the device really has.
 **algorithm**
 A device block is one shape with a device-specific middle. A device thread — the
 vendor library's own callback, or one this block owns — puts samples into a bounded
-drop-newest ring; a consumer thread drains staged settings, converts, and hands whole
+drop-newest ring; a consumer thread applies the settings a host changed, converts, and hands whole
 blocks to `holdAndPublish`, which holds and retries until the output edge takes
 them. A consumer thread that pulls from a library with a blocking receive can instead
 receive into a reservation on the output edge and publish it, placing the same tags on its
@@ -80,7 +81,7 @@ progress counter, which every block that consumes samples moves. On a core whose
 a timed wait, the wait ends when the reader takes samples. On a core without one, the source
 reads the counter sixteen times across the bound, and the wait ends at most one step after the
 reader takes samples. The wait is bounded by the time the stream takes to fill half the edge
-at its rate, and by 0.1 s, which is how late a stop or a staged setting reaches a source whose
+at its rate, and by 0.1 s, which is how late a stop or a setting a host changed reaches a source whose
 edge stays full. A source moves the progress counter after the span holding its samples is
 released, because the edge takes the samples at the release; a reader woken earlier would
 find nothing. The appliers write the device under one control mutex.
@@ -89,21 +90,37 @@ find nothing. The appliers write the device under one control mutex.
 Settings in and CF32 out. The first block of every stream carries the rate and the frequency
 in force as `gr:sample_rate` and `gr:frequency` tags. A periodic timing tag goes out, and a
 `gr:rx_overflow` marker on every discontinuity.
-`describeControls()` states the control surface; `setControl` and `setElementGain` apply
-it. The message properties of the shared files answer that surface, those writes and those
-readings to a caller outside the graph. `readSensors()` publishes what the device and the
-stream produce: the device's own sensors and, beside them, what the stream has lost and what
-the unit is, neither of which a device sensor reports. A value a control or a setting sets
-is never a reading; the control surface states it. The analog filter in force is the one
-exception, since a fixed filter has a width and no control. A device with no
+`describeControls()` states the control surface, the domain of each value on the unit in
+force. A host writes the device through the block's settings and reads its readings and
+counters through `get()` of the block's `Status` members. Every family declares every value a
+host sets, its device controls and its gains by element among them, as a member of
+`Settings`; its hook writes the device, assigns the value the device took to a key that has
+no reading, leaves `sample_rate`, `frequency`, `lo_offset` and a `bandwidth` that has a
+reading at the value set, and fails a key the device refuses, and its `start()` writes every value at the open, fails on one the device
+refuses, and leaves each setting at the value set. The readings `current_sample_rate`,
+`current_frequency` and, where a source tunes with an LO offset, `current_lo_offset` state
+the rate, the tune and the offset the device holds while the block runs, with the reason
+where it holds another value than the one set. A block whose device lands a rate or a tune
+on a grid compares through `holdsAsSet()`: the figure is the device's read-back where it
+gives one and the value written where it gives none, and the reason comes only past `kReadingToleranceHz`, 0.5 Hz, the rounding a device grid or a tuner in whole
+hertz makes. libcapture's device contract names the blocks that do, the three transmitting sinks
+among them; the others keep their own comparisons. `CurrentValues` in `Device.hpp` publishes them: a start, a device callback or
+a control thread states a reading at once, the hook keeps one for the first thread outside it,
+since core refuses a publish inside the hook, and `applyChangedSettingsAndReadings()` publishes
+what the hook kept right after the apply; a sink does it in its work call. A descriptor names
+its reading in `reading`. No thread assigns a
+`Status` member: core copies `Status` without a lock, and one assigned member makes the next
+copy write over every published value. The `Status` members carry what the device and the
+stream produce: what the stream has lost, the stream state, what the unit is, and the
+device's own readings; a family whose sensors differ from unit to unit builds them from
+`SensorReading` records, which carry a number, its unit and a state apart from the display text. A value a setting sets is never a reading. The analog filter in force is
+the one exception, since a fixed filter has a width and no control. A device with no
 sensor chain of its own still publishes what its firmware states about its sample loop —
 the mode it is in, the shortfalls its own buffer has taken, the reason it last stopped —
 because those are the readings that say whether a gap came from the radio or from the host.
 A device whose firmware states nothing at all publishes which tuner the unit carries.
-A reading an operator watches while receiving is brief: the stream state, an overload,
-dropped samples, a lock, a measured error. A transport diagnostic and the unit's name are
-not, and a one-line glance leaves them out.
-A sweep asks for the whole set or for the readings one poll can afford.
+A device sensor an operator watches while receiving is brief: a lock, a measured error. A
+transport diagnostic is not, and a sweep asks for the whole set or for the brief ones alone.
 A value a device library reads only when it opens the device — a transport size, a
 converter clock, a wire format — is a setting rather than a control, because a write of it
 while the device is open reaches nothing.
@@ -161,7 +178,7 @@ while the device is open reaches nothing.
   block forwards the new rate as a tag at the current write position, so publishing them
   behind it would label them with a rate they were not taken at and time them by it as well.
   The block already drained out of a ring is dropped too: the publish holds and retries and
-  applies staged settings inside its own loop, so it carries the stream's own generation and
+  applies the settings a host changed inside its own loop, so it carries the stream's own generation and
   abandons a block whose generation has passed. The publish answers how much of the block it
   handed over, and the part it abandoned is counted as lost. A marker names which of the three made the
   hole: a buffer that ran over, a packet the link lost, or the block's own drain across the
@@ -292,9 +309,76 @@ while the device is open reaches nothing.
 - Leaving an AGC writes the mode and then the gain the block holds: the overall gain
   first, then every element a caller moved while the loop had it, so the device ends on
   the more specific value rather than on whatever the overall setting last carried.
+- After every gain write of the hook, the one that ends an AGC included, a block assigns its
+  overall gain and its gain elements both from what the device holds, so a host that reads
+  either reads what the device took rather than what it asked. A gain the open lands on a
+  step leaves the setting as set, and no reading states it: the step lies within the noise.
+- A hook that fails a key after writing earlier keys of the batch writes those keys back to
+  the device from `old` and assigns each its value from `old` before the failure, so `get()`
+  after the failed batch answers the values before it. No hook calls `publish()`: core refuses
+  a publish during the apply and keeps no value of it.
+- A list that holds a value per channel, such as the gains of a radio whose channels each
+  have their own, takes one entry per channel the block streams, each written to its own channel, and the check
+  refuses a longer list before any write: an entry past the channels is one nothing reads,
+  and a graph file that saved it would mean something other than it says.
+- The description states `gain_elements` in each channel group, beside `gains`. On a
+  one-channel block each element takes a number or a list of one, an empty list keeps the
+  element's gain, and a list of two is refused; the hook writes the map back with numbers,
+  which `get()` answers (`capture::detail::elementNumbersOf` in `Properties.hpp`).
+- A sensor of the description states its type, a choice's words, and a number's unit and
+  resolution, and nothing on how to show it. The resolution is the smallest step the reading
+  can state that a user can act on. A reading holds one fact, a number as a number. The test
+  support holds each sensor's type to its `Status` member's C++ type. A state number or a
+  word of flags a device defines is a number with no unit: `kBareNumbers` in the test support
+  and `BARE_NUMBERS` in `common/radio/check.py` name the keys, `gps_servo_state`
+  and `gps_servo_health`, and both refuse any other number without a unit and a unit on
+  these. `expectDeclares` takes the sensors a described unit cannot state, which its text
+  leaves out. Before an open a description lists every sensor a unit of the family may
+  state; after one it lists a sensor only where the unit read can state it, where the block
+  learns that at the open, and the block holds a sensor left out at its not-stated value. A
+  list, one entry per running channel, says in `kNotStatedList` that it is empty until a
+  start has read the unit and from a stop on, and a list of numbers in `kNotStatedEntry`
+  that NaN in an entry is a channel not stated as well.
+- A reading the unit did not state is NaN, `unread` or empty. The block's `publishNotStated()`
+  runs at the entry of `start()` before the open, and in `stop()` after the release; a block
+  that holds a stream state writes it first, `starting` at a start and `stopped` or `failed` at
+  a stop (each `a-start-that-fails-at-its-open-reads-not-stated` and each
+  `a-stop-reads-not-stated` case of such a block holds that order), and a block that holds none
+  publishes the values alone. The start and the stop publish the same values. A host that
+  reads the word and the readings in one `get()` and reads `streaming` holds, for each such
+  reading, a value of the run that streams or the not-stated value: never a value of a run
+  before. A reading that waits for its first poll reads not stated under `streaming` until
+  that poll. A host that reads key by key reads the word again behind the readings. A stop on
+  another thread than a start waits for the start's last steps in each block that holds a
+  `_startMutex`, which libcapture's device contract names (each `stop-waits-for-a-start` case),
+  so the last word is the stop's. In each such source `stop()` calls
+  `passStartInItsLastSteps()` of `common/include/capture/common/Device.hpp` first and the
+  start asks `stopArrivedInStart()` under the mutex; the one such sink raises the flag and
+  passes the mutex in its own teardown. A host that reads a block whose open waits or has
+  failed reads NaN for each such number, and one that reads a stopped block no filter, lock or
+  level of a unit the block has released. A block never started reads the same: the `Status`
+  member of a number of the device defaults to `kNotRead`. Core compares a NaN member as
+  unchanged at each copy (two NaN are equal there) and never sends it over a value published; a
+  count the block keeps for its own run defaults to 0 (each family's
+  `a-block-never-started-reads-not-stated` case). A list of one entry per running channel is
+  empty from the entry of a start until the open has read the unit and from a stop on. The
+  stream state, `radio`, the unit's facts an open read and the counts of the run that ended
+  keep their values across the stop; the next start clears the counts. The block's own gauges
+  `queued_samples`, `unconfirmed_bound` and `ring_idle` and the `sample_rate` and `frequency` a
+  source with no tuner states keep their last values as well. Each family's page names its
+  cases.
+- A hardware switch — DC power on the antenna connector, a clock or a trigger on a header —
+  is saved with a graph, since a graph that needs it powers what it was built for, and is
+  left off at every stop and at every start that fails after the open, whatever the setting
+  holds: the device keeps the last state written, and the next program to open it, or the
+  person who unplugs the antenna, should find no power there. The next start writes the
+  setting again.
+- The device selector, and every setting a family reads only at its open and marks
+  stopped-only, is refused while the block runs: core refuses the write before the hook sees
+  it, so the setting never states a unit or a value the stream is not running on.
 - Every applier is idempotent and makes no device call for a value already in force,
-  because the staged settings map is replayed after streaming starts and a redundant rate or
-  tuning write disturbs a running radio for nothing. Each applier remembers its last
+  because a batch can carry a value in force again and a redundant rate or tuning write
+  disturbs a running radio for nothing. Each applier remembers its last
   written value per open device, since a freshly opened device holds none of the previous
   one's state.
 - A source whose output port reaches nothing ends its own block. The publish holds and
@@ -316,12 +400,11 @@ while the device is open reaches nothing.
   never run together, and the liveness flag stays false until start raises it, which keeps
   every other holder out. Nothing that runs after that flag is raised may read the handle
   without the mutex.
-- A control entry point of a source reads no settings member. The settings drain rewrites
-  those members on the streaming thread under the settings machinery's own mutex, which a
-  block never takes, so a control path called from another thread has no lock in common with
+- A thread outside the settings hook reads no settings member. The framework applies a batch
+  under its own mutex, which a block never takes, so another thread has no lock in common with
   the writer — and for a vector setting the read can follow the reassignment that freed the
   buffer. Each applier therefore keeps what the device was given in a member guarded by the
-  control mutex, and the control paths read that.
+  control mutex, and the other threads read that or `get()`.
 - `TeardownGuard` is the last data member of every source, so it runs first. No buffer
   a device callback writes into may be declared after it: members are destroyed in reverse
   declaration order, so such a buffer is freed while the callback is still running.
@@ -378,14 +461,12 @@ down and bring it back.
 
 **io**
 CF32 in, full scale 1.0 in each part. A sink reads the burst tags `gr:tx_sob`, `gr:tx_eob` and
-`gr:tx_time` where its family's knowledge says so, and ignores every other tag. Settings in — the
-source's names, with the `tx_` prefix for what a transmitter has and none for what it has
-not, so one caller drives both directions identically. `enumerateDevices()` offers the pairs
+`gr:tx_time` where its family's knowledge says so, and ignores every other tag. Settings in, under the
+source's names, so one caller drives both directions identically. `enumerateDevices()` offers the pairs
 the source offers, from one body both families call. `describeControls()` states the transmit
-control surface. `setControl()` writes every id that surface states other than SAMPLE_RATE and
-FREQUENCY, bounded by the domain the descriptor carries. A sink answers the four message
-properties exactly as a source does. `readSensors()` publishes its own readings under `tx_` ids, the unit's
-name as `device_model`, and whatever the device reports. The status readers take the control
+control surface, and a host writes each control through the setting it names. A sink answers
+the two message properties exactly as a source does. Its `Status` members carry its readings,
+the unit's name as `device_model`, and whatever the device reports. The status readers take the control
 mutex with a two-millisecond deadline, in every sink, and answer the device-is-down value where
 they cannot get it inside it. That answer
 means the reading did not arrive and is asked for again; it does not say the device has
@@ -395,7 +476,10 @@ device with its sending path in place.
 **guarantees**
 - A part outside plus or minus 1 is clipped and never wrapped, in every sink. The block
   applies the bound, rather than whatever converts the samples afterwards, and a part that
-  is not a number becomes zero in the same place.
+  is not a number becomes zero in the same place. The span form of `clipUnit` gives the
+  sample form's bits for every input, in four-lane vectors under GCC and Clang and a sample at
+  a time elsewhere; a sink that clips a whole span with it writes the ring a stretch at a
+  time (`writeWhatFitsInRuns`).
 - A work call never waits on the device. A ring with no room consumes nothing and answers
   `INSUFFICIENT_OUTPUT_ITEMS`, so the scheduler offers the same samples again and nothing the
   caller handed over goes missing. The ring's own drop counter never moves.
@@ -411,7 +495,7 @@ device with its sending path in place.
   the bracket where the ring has neither a producer nor a consumer. A scheduler that parks its
   worker on the graph's progress counter has to wake inside that quarter second, and a drain
   here bumps no progress counter when it frees ring room: under
-  `ExecutionPolicy::singleThreadedBlocking` that park is `timeout_ms`, 100 ms by default.
+  `ExecutionPolicy::single_threaded_blocking` that park is `timeout_ms`, 100 ms by default.
 - The queue never takes more storage than the bound's byte ceiling, 4 GiB by default, which
   holds a quarter of a second of CF32 at 2 GS/s. A family whose sink states the bound as
   settings takes a host's own figures; one that states none takes the defaults. The floor wins
@@ -476,7 +560,7 @@ device with its sending path in place.
   samples again. A status reader holds that mutex for two milliseconds at most and an applier
   for its own play-out.
 - Every applier is idempotent and makes no device call for a value already in force, because
-  the staged settings map is replayed after the stream starts. A rate already in force is not
+  a batch can carry a value in force again. A rate already in force is not
   written again; a new one ends the burst in flight first.
 - The analog filter follows the rate: every rate change derives it again. Each family states
   how wide it sets the filter against the rate.
@@ -497,12 +581,8 @@ device with its sending path in place.
   device coerced is written back into the setting, before a stream starts and at every change,
   so every reader, the rate tag on a stream's first block and every forwarded tag carry one
   number.
-- A setting a block writes back reaches the block's own readers as soon as the applier returns.
-  The framework's parameter map holds a copy of the members rather than a read of them, and a
-  sweep takes that copy twice: once before it calls the block's settings hook and once after
-  it. A write-back made by an applier the hook runs therefore reaches the map at the end of the
-  same sweep, and one made outside a sweep waits for the next sweep. A caller taking the value
-  from the block's own reader sees either at once.
+- A setting a block writes back in its apply hook is the value `get()` answers once the hook
+  returns.
 - A gain reaches the device inside the range the device states. A vendor library coerces a
   request past that range without refusing it, so the bound is applied here and the move is
   said out loud.
@@ -552,7 +632,7 @@ send that cannot place its samples ends the drain, and the work call ends the bl
 ## The shared files
 
 **io**
-Every block of either family answers four GNU Radio 4 message properties, started or not. Its
+Every block of either family answers two GNU Radio 4 message properties, started or not. Its
 `ControlProperties` member, built from the block's own pointer, registers them when the block
 is built, and `answerControlProperty` in `Properties.hpp` answers them. A caller outside the
 graph writes a message to the scheduler's message input, with the block's unique name as the
@@ -565,32 +645,11 @@ request and calls `processScheduledMessages()` on the model from its own thread.
   `controlSurface()`: `describeControls()` for the device the block holds, at the rate and
   the frequency in force. A block that has not started, idle or initialized, answers
   `probeControls` over its own type for the selector, the rate, the first frequency, the gain
-  mode and the wire format it holds staged, or set where nothing is staged, and an error where
-  that probe could not open the unit. `TruthContext` carries the gain mode and the wire format
+  mode and the wire format `get()` answers, a value set that waits for the next start
+  included, and an error where that probe could not open the unit. `TruthContext` carries the gain mode and the wire format
   for the probe; an empty wire format is the family's default. A subscriber receives the same body again each time the surface differs from the one
-  last sent. A block checks after each settings drain, at the end of each start and after each
-  write through `control`. Unsubscribe takes no reply, and Set is refused.
-- `control` answers Set of `{id, value}`. A descriptor that is a gain goes through
-  `setElementGain` where the block has one, and every other id through `setControl`. The
-  reply is `{id, value, requested, read_back}`. `value` is the value in force: the block's
-  own read-back where `read_back` is true, from `elementGain` for a gain element or the
-  family's `controlValue`, and the request bounded by the descriptor where it is false. An
-  error reply names the id and says which refusal it met: the surface states no such id,
-  the device refused the value, or the block holds no open device. `SAMPLE_RATE` and
-  `FREQUENCY` go through neither: the write stages `sample_rate` or `frequency` unbounded, on a
-  started block or not, and the reply carries the staged value with `read_back` false. The
-  block applies it at its next settings drain as any setting write. `GAIN_MODE` stages
-  `gain_mode` the same way, true for any value but zero, where the surface the block states
-  carries the descriptor, and is refused as an unknown id where it does not.
-- `sensors` answers Get with `{sensors: [reading, ...]}`: the stream state first, then
-  `readSensors()`, or `cachedSensors()` where a block keeps a cache. A request carrying
-  `{sweep: "full"}` asks for a family's full sweep, and for the brief sweep otherwise. A cached
-  answer of either kind carries the newest reading of each id that any sweep has landed, and
-  the sweep the request queues lands for a later request. A full request made before any full
-  sweep has landed answers the brief readings and `sensors_whole_pending`. A block whose
-  device is down answers the stream state alone, and a block whose device is up and did not
-  answer the sweep answers an error. A subscriber receives every set a Get produces for
-  another client. Subscribe and Unsubscribe take no reply.
+  last sent. A block checks after each settings hook and at the end of each start.
+  Unsubscribe takes no reply, and Set is refused.
 - `devices` answers Get with `{devices: [{label, selector}, ...], opens}` from the family's
   `enumerateDevices()`. `kListingOpens` on every block says whether that listing opens a unit
   to name it; such a family lists nothing unless the request carries `{allow_open: true}`, and
@@ -604,66 +663,95 @@ request and calls `processScheduledMessages()` on the model from its own thread.
   the descriptor out.
 - `GAIN_MODE` is a toggle that is not a gain, stated where the unit has an automatic gain
   mode, before `SAMPLE_RATE`. Its default is the `gain_mode` the block holds: `TruthContext`'s
-  gain mode for a probe, and for a running block a mirror its start and its settings drain
+  gain mode for a probe, and for a running block a mirror its start and its settings hook
   write, which `controlSurface()` reads without a lock. A family without the mode states none,
   so its presence in a surface says whether `gain_mode` does anything.
 - The stream state is `streamStateOf()` in `Properties.hpp`, one of the words of
   `stream_state`: `failed` in the error state or where the family's `streamDead()` says the
   stream gave up, `streaming` or `starting` while running as the device is up or not, `paused`
-  while paused, and `stopped` otherwise. `streamStateReading()` states it under
-  `rx_stream_state` or `tx_stream_state`, brief, and good while streaming. The analog
-  bandwidth, `rx_analog_bandwidth`, is a family's own reading, built by
-  `analogBandwidthReading()` as whole hertz and read back by `analogBandwidthIn()`. Every
-  source states the samples it lost, `rx_dropped_samples`, brief, and after it the tags its
-  port refused, `rx_dropped_markers`, not brief, built by `droppedSamplesReading()` and
-  `droppedMarkersReading()`. A count has no pass or fail sense and reads good.
+  while paused, and `stopped` otherwise. A block publishes its stream state as the `Status`
+  value `stream_state`. The filter width a device applied is a family's own `Status` value in
+  hertz, `current_bandwidth` in every family that reports one; the setting is `bandwidth`. A source
+  states the samples it lost, `dropped_samples`, and the tags its port refused,
+  `dropped_markers`, as `Status` counts.
 - A descriptor map carries `id`, `label` and `unit` as strings, `kind` as a 32-bit integer,
   `min`, `max`, `step`, `default` and `inoperative_above_hz` as numbers, `options` as a list
   of strings, `list_values` as a list of numbers, `is_gain`, `rate_derived`, `session_only`
-  and `any_in_range` as booleans, `applies_at` as the string `runtime` or `start`, and `ranges`
-  as a list of `[min, max]` pairs, empty for one span and read empty where the key is missing.
-  A reading map carries `id`, `label` and `value` as strings and `good` and `brief` as
-  booleans. `controlToMap`, `controlFromMap`, `sensorToMap`, `sensorFromMap`, `devicesReply`,
-  `devicesFromReply` and the reply helpers beside them are the one spelling of these keys.
+  and `any_in_range` as booleans, `applies_at` as the string `runtime` or `start`, `ranges`
+  as a list of `[min, max]` pairs, empty for one span and read empty where the key is missing,
+  and `depends_on` as a string, the id of the toggle the control acts under, empty and read
+  empty where the key is missing. `setting` and `element` are strings, the setting a host
+  writes for the control and the key of its map for a gain element, `choices` a list of
+  strings, the enumerator name of each option of an enumeration, and `reading` a string, the
+  `Status` value that states what the device holds for the control; each is empty, and read
+  empty where the key is missing, where the family states none. `SAMPLE_RATE`, `FREQUENCY`
+  and `GAIN_MODE` name `sample_rate`, `frequency` and `gain_mode`, except where the two are a
+  family's readings, a monitor or a fixed-rate unit, whose descriptors name no setting. A
+  block that states `current_sample_rate` and `current_frequency` names them as the readings
+  of `SAMPLE_RATE` and `FREQUENCY`; `BANDWIDTH` names `current_bandwidth` where the block
+  states it, and an `LO_OFFSET` descriptor names `current_lo_offset`. A gain element names
+  none.
+  `controlToMap`, `controlFromMap`, `devicesReply`, `devicesFromReply` and the reply helpers
+  beside them are the one spelling of these keys.
 - `anyInRange` on a list descriptor says its device also takes every value between `min`
   and `max`, beside the entries of the list, and `clampToControl` bounds such a list to the
   span of both. A list without it takes its entries alone. A caller draws a list as a
   selection over its entries, and lets a person enter a value in the range where the
   descriptor carries it. `false` is the default of a seed, a descriptor and a map without the
   key.
+- `dependsOn` (`depends_on` in a map) names the toggle control that must be on for this
+  control to act. A write to the control is taken while the toggle is off and acts when it
+  turns on; a caller shows the control as inactive until then. An empty one says the control
+  acts alone.
 - `appliesAt` on a descriptor says when a write takes effect: `Runtime` in the running
-  stream, `Start` at the next start of the stream. `setControl` refuses a write to a stopped
-  block. A family either keeps a `Start` write made while the device is up for the next start,
-  or takes only the value in force and refuses any other, as its README states. A caller
-  that builds
-  a new block for the next start passes the value as the open-time setting the family's
-  README names for the control. `Runtime` is the default of a seed and of a descriptor, and
+  stream, `Start` at the next start of the stream. A setting written while the device is
+  closed stands, and the next start writes it. A family either keeps a `Start` write made
+  while the device is up for the next start, or marks the setting stopped-only, which the
+  framework refuses on a running block. `Runtime` is the default of a seed and of a descriptor, and
   `controlFromMap` reads it for a map without `applies_at` and for any word there other than
   `start`.
-- `listDevices<Blocks...>()` answers one `DeviceListing` per unit and family: the family's
-  `kDevice`, the listing's label and device string, and whether a source and a sink of the
-  family were given. `probeControls<Blocks...>(family, transmit, ctx)` answers the list the
+- `listDevices<Blocks...>(request)` answers one `DeviceListing` per unit and family: the
+  family's `kDevice`, the listing's label and device string, and whether a source and a sink
+  of the family were given and asked. The `ListingRequest` names one family or none, the
+  directions asked, and `allowOpen`; a family whose `kListingOpens` is true is asked only with
+  `allowOpen`, false by default. `probeControls<Blocks...>(family, transmit, ctx)` answers the list the
   `controls` property of a running block gives for the same device at the same rate. A
   family whose surface needs an open device names its record as `Truth` beside
   `probeTruth`, which the probe calls first, and the probe of such a family opens the device
   for its length. `listFamilies<Blocks...>()` answers one `CompiledFamily` per
-  family the blocks belong to, with the directions given for it, and asks no device.
-- `capture::discovery::families()`, `listDevices()` and `probeControls(family, transmit,
+  family the blocks belong to, with the directions given for it and its `kListingOpens` as
+  `opens`, and asks no device.
+- `capture::discovery::families()`, `listDevices(request)` and `probeControls(family, transmit,
   ctx)` in `DiscoveryLibrary.hpp` answer as the three templates do over every block of the
   families a build lists. A device directory's `include/capture/<device>/Discovery.hpp` states
   its family's blocks as one `BlockList`, and the build writes a header of its own that
   includes the listed fragments and names their lists; the source joins them in that order
   and links each listed family's vendor library. Every library built from the source defines
   the same names, so a process holds one.
-- A block that keeps a record of its non-gain controls reads them back through
-  `controlValue`. A block that keeps none answers a non-gain write with the bounded request.
+- `parseDeviceString` in `DeviceString.hpp` is the one reading of a device string, for a
+  host and a block alike: the driver, the other pairs with their quoting removed, and
+  `params`, the text without the driver that a block takes as `device_parameter`.
+  `kwargsValue` reads a key through it, so a host and the block it builds read one value
+  for one key. A text wrapped whole in single quotes is read without them; a value quoted
+  from its first character keeps its commas, with backslash escapes inside the quotes; a
+  quote further into a value is a character of it; space around keys and values is no part
+  of them; the first of two pairs of one key is the one read. `DeviceString::find(key)`
+  answers whether the string names a key, `sim=` naming it with an empty value, and `value`
+  is its answer with an empty string for none; for `driver` it answers the driver, and
+  nothing where that is empty. `DeviceString::soapyText()` writes the string a host hands
+  SoapySDR: `driver=<driver>,` and each other key once with its first value as read, with no
+  quoting added. SoapySDR's `KwargsFromString` keeps the last pair of a key, splits at every
+  comma, quoted or not, and removes no quoting, so a value holding a comma reaches a module
+  cut at the comma.
 
 **guarantees**
 - A block of either family whose start fails ends the run it is in. The block releases what
   its start opened, prints the reason on the console under its own tag and throws the reason
   from `start()`. The framework puts the block in ERROR, the scheduler winds the run down, and
-  `runAndWait()` fails with the block's reason. A block whose start threw is never given
-  `stop()`, so the release comes before the throw. A stop a block asks for inside its start
+  `runAndWait()` fails with the block's reason. The framework runs the block's
+  `stop()` once behind a start that threw: `stream_state`, which the start left at
+  `starting`, reads `stopped` from then on, and the stop releases what the start had not
+  (each family's case of a start that threw). A stop a block asks for inside its start
   would end that block alone: the scheduler counts the start as a success, and a block that
   never streamed publishes no end-of-stream, so its consumers would wait for samples that
   never come.
@@ -694,18 +782,15 @@ Nothing in a device directory is compiled into the library. Those headers instan
 consumer that has GNU Radio 4 and the vendor headers; the `capture-headers` target compiles
 one translation unit per device header so that a mistake is a diagnostic here rather than in
 whichever consumer got there first.
-`Env.hpp` and `Threading.hpp` have twins in a consumer's own kit: the same code under
-another namespace, in two repositories. This is the capture library's own copy, which its
-device threads use, and no translation unit sees both — but one process can hold both, and
-only one of them may adopt the fast cores. The base set a copy records is the affinity the
-process holds when it runs, so a second copy reads a set the first has already narrowed,
-finds every processor in it quick, and settles on "all of one kind": its `useAllCores()` is
-then a no-op for the life of the process and a background thread demoted through it keeps
-the quick cores. Nothing in this library calls `runInBackground`, `lowerOwnPriority` or
-`useAllCores`: the device threads name themselves through `nameStreamingThread`, and a
-thread whose caller asks for a placement takes it through `placeStreamingThread`, which pins
-it to the one processor asked for and asks for the real-time round-robin class. The
-constraint falls on whichever program links both copies.
+`Threading.hpp` acts on the calling thread alone and sets no policy for the process. Which
+processors a program runs on is the program's own decision, made before it starts a thread,
+and every thread this library creates inherits it. `runInBackground` names the thread and
+lowers its priority, and leaves its processors as inherited: a program that keeps its sample
+path on some processors widens a background thread itself. Nothing in this library calls
+`runInBackground` or `lowerOwnPriority`: the device threads name themselves through
+`nameStreamingThread`, and a thread whose caller asks for a placement takes it through
+`placeStreamingThread`, which pins it to the one processor asked for and asks for the
+real-time round-robin class.
 `placeOwnThread` asks for nothing where the priority is 0 or below and the processor below
 0, and the thread then keeps the class and the processors it started with. A refusal of
 either names the reason and changes nothing about that part of the thread.

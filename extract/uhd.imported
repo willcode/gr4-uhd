@@ -3,17 +3,21 @@
 #
 # The files the last import from libcapture placed in this tree, one path per line.
 # extract/copy.py writes this file and reads it at the next import.
-# This copy is of libcapture as of 2026-11-01, at "Report every source's losses in one form", its last change to these files.
+# This copy is of libcapture as of 2026-12-17, at "uhd, ad9361: the package documents hold on GNU Radio 4 main", its last change to these files.
 uhd/CMakeLists.txt
 uhd/README.md
 uhd/include/capture/uhd/Device.hpp
 uhd/include/capture/uhd/Discovery.hpp
+uhd/include/capture/uhd/Radio.hpp
 uhd/include/capture/uhd/Sink.hpp
 uhd/include/capture/uhd/Source.hpp
 uhd/include/gnuradio-4.0/capture/uhd/UhdBlocks.hpp
+uhd/test/B205miniUnit.hpp
+uhd/test/B210Truth.hpp
 uhd/test/PlaceholderHandle.hpp
 uhd/test/UnparsedAddress.hpp
 uhd/test/hw_uhd.cpp
+uhd/test/probe_uhd.cpp
 uhd/test/qa_controls_uhd.cpp
 uhd/test/qa_discovery_library_uhd.cpp
 uhd/test/qa_discovery_uhd.cpp
@@ -23,23 +27,33 @@ LICENSE
 README.md
 REUSE.toml
 common/cmake/capture.cmake
+common/cmake/radio.cmake
 common/include/capture/common/ControlDesc.hpp
 common/include/capture/common/CoreListing.hpp
+common/include/capture/common/Description.hpp
 common/include/capture/common/Device.hpp
+common/include/capture/common/DeviceString.hpp
 common/include/capture/common/Discovery.hpp
 common/include/capture/common/DiscoveryLibrary.hpp
-common/include/capture/common/Env.hpp
+common/include/capture/common/OnReturn.hpp
 common/include/capture/common/Properties.hpp
+common/include/capture/common/RadioLabels.hpp
+common/include/capture/common/RadioSettings.hpp
+common/include/capture/common/RadioText.hpp
 common/include/capture/common/Ring.hpp
 common/include/capture/common/Sink.hpp
 common/include/capture/common/Source.hpp
+common/include/capture/common/Texts.hpp
 common/include/capture/common/Threading.hpp
+common/radio/check.py
+common/radio/labels.yaml
 common/src/common/DiscoveryLibrary.cpp
+common/test/support/Built.hpp
 common/test/support/Cases.hpp
-common/test/support/Held.hpp
+common/test/support/Description.hpp
 common/test/support/Labels.hpp
 common/test/support/Losses.hpp
-common/test/support/Readings.hpp
+common/test/support/PublishOrder.hpp
 common/test/support/ScheduledGraph.hpp
 common/test/support/Surface.hpp
 knowledge/common.md

@@ -5,6 +5,8 @@
  */
 #pragma once
 
+#include <capture/common/DeviceString.hpp>
+
 #include <algorithm>
 #include <charconv>
 #include <cstddef>
@@ -27,9 +29,9 @@
 namespace capture {
 
 /*| contract: the value a key carries in a "key=value,key=value" device string, and an empty
-        string where the string names no such key. Space around a key or a value is not part of
-        it, a comma inside single quotes separates nothing, and a value wrapped in single quotes
-        comes back without them.
+        string where the string names no such key, as parseDeviceString reads the string. Space
+        around a key or a value is not part of it, a comma inside a quoted value separates
+        nothing, and a quoted value comes back without its quotes.
     frame: the key=value spelling of a device string, and the spelling a person types:
         "index=0, serial=00000001" names a serial, and "label='unit 1,serial=x',serial=A1" names
         the serial A1.
@@ -38,46 +40,9 @@ namespace capture {
         radio and says nothing. A comma and a space produce a key with a space in front of it,
         and that key matched nothing at all; a quoted value carrying a comma split into
         two pairs, so the text after it read as a key of its own.
-    verified-by: controls.device-string-key-lookup
+    verified-by: texts.a-host-takes-a-device-string-apart
 */
-inline std::string kwargsValue(const std::string& kwargs, const std::string& key) {
-    const auto trim = [](std::string_view s) {
-        while (!s.empty() && (s.front() == ' ' || s.front() == '\t')) {
-            s.remove_prefix(1);
-        }
-        while (!s.empty() && (s.back() == ' ' || s.back() == '\t')) {
-            s.remove_suffix(1);
-        }
-        return s;
-    };
-
-    const std::string_view text(kwargs);
-    std::size_t            pos = 0;
-    while (pos <= text.size()) {
-        // The end of this pair: the next comma that is not inside single quotes.
-        std::size_t end    = pos;
-        bool        quoted = false;
-        while (end < text.size() && (quoted || text[end] != ',')) {
-            if (text[end] == '\'') {
-                quoted = !quoted;
-            }
-            ++end;
-        }
-        const std::string_view pair = text.substr(pos, end - pos);
-        if (const auto eq = pair.find('='); eq != std::string_view::npos && trim(pair.substr(0, eq)) == key) {
-            std::string_view value = trim(pair.substr(eq + 1));
-            if (value.size() >= 2UZ && value.front() == '\'' && value.back() == '\'') {
-                value = value.substr(1, value.size() - 2UZ);
-            }
-            return std::string(value);
-        }
-        if (end >= text.size()) {
-            break;
-        }
-        pos = end + 1;
-    }
-    return {};
-}
+inline std::string kwargsValue(const std::string& kwargs, const std::string& key) { return parseDeviceString(kwargs).value(key); }
 
 /*| contract: the request, when the device states a range that holds it, and nothing when no
         range does.
@@ -102,8 +67,9 @@ inline std::optional<double> frequencyInRange(double requestHz, std::span<const 
 
 /*| role: when a write of one control takes effect.
     contract: Runtime, the write reaches the running stream. Start, the device reads the
-        setting only at the next start of its stream. setControl refuses a write to a stopped
-        block. A family either keeps a Start write made while the device is up for the next
+        setting only at the next start of its stream. A setting written while the device is
+        closed stands, and the next start writes it. A family either keeps a Start write made
+        while the device is up for the next
         start, or refuses every value but the one in force; its README says which. A caller
         that builds a new block for the next start passes the value as the open-time setting
         the README names.
@@ -145,19 +111,43 @@ struct ControlSeed {
     bool               sessionOnly = false;
     AppliesAt          appliesAt   = AppliesAt::Runtime;
     bool               anyInRange  = false;
+    /*| frame: dependsOn names the toggle control this one acts under, and is empty for a
+            control that acts on its own. A descriptor of a control with a dependency carries
+            the toggle's id here, whatever its default. */
+    const char*        dependsOn   = "";
+    /*| contract: setting names the block's setting a host writes for this control, and element
+            the key of that setting's map where the setting holds one value per gain element.
+            choices holds nOptions enumerator names, the words the setting takes for the options
+            in order, where the setting is an enumeration. Empty, empty and null where the
+            family states none.
+        why: a host that holds no block type lays its controls out from the descriptors and
+            writes each through the setting the descriptor names; an option label is a word for
+            a person, which the setting refuses.
+    */
+    const char*        setting     = "";
+    const char*        element     = "";
+    const char* const* choices     = nullptr;
+    /*| contract: reading names the Status value that states what the device holds for this
+            control while the block runs, which the setting does not: the tune, the rate or the
+            filter the device took in place of the one set. Empty where the setting states it.
+        why: a setting keeps the value set. A host that shows what is in force reads the
+            reading the descriptor names, and the setting stays the value it saves.
+    */
+    const char*        reading     = "";
 };
 
-/*| role: one live reading from a device's own sensors or from the stream a block runs.
-    contract: a reading is something the device or the stream produces. A value a control or a
-        setting sets is never a reading: the control surface states it. The analog bandwidth is
-        the one exception, the filter in force, which a fixed filter states and no control
-        reaches. brief marks the readings an operator watches while receiving: the stream
-        state, an overload, dropped samples, a lock, a measured error. A transport diagnostic
-        carries brief false: a drill-down reads it and a glance row leaves it out.
+/*| role: one reading of a device's own sensors, for a family whose sensors differ from unit
+        to unit and so cannot be fixed Status members.
+    contract: a reading is something the device produces. A value a setting sets is never a
+        reading. brief marks the readings an operator watches while receiving: a lock, a
+        measured error. A transport diagnostic carries brief false: a drill-down reads it and a
+        glance row leaves it out.
     frame: label is a short noun phrase for a person. value is display-ready, unit included
-        where the label does not name what is counted.
-    invariant: a device's readings exist only while the source is streaming, read from the
-        open device. The stream state is the one reading of a block whose device is down.
+        where the label does not name what is counted. number holds the quantity in unit as
+        the device states it, where the reading is one. state holds a two-state sensor's
+        state.
+    invariant: a device's readings exist only while its device is open. A block reports the
+        set as one Status value; every other reading of a block is a Status member of its own.
     trap: good carries the meaning of a two-state sensor: a lock that is not locked reads
         false. A reading with no pass or fail sense reads true. The field good is therefore no
         validity flag.
@@ -169,6 +159,9 @@ struct SensorReading {
     std::string value; // formatted value, unit included
     bool        good  = true;
     bool        brief = true;
+    std::optional<double> number{}; // the quantity, where the reading is one
+    std::string           unit{};   // the unit of number, as the device states it
+    std::optional<bool>   state{};  // a two-state sensor's state
 };
 
 /*| role: the caller state a control surface may depend on.
@@ -212,6 +205,11 @@ struct ControlDesc {
     AppliesAt                appliesAt          = AppliesAt::Runtime;
     bool                     anyInRange         = false; // a list that takes [min, max] too (see ControlSeed)
     std::vector<std::pair<double, double>> ranges; // the spans of a range control, where there are several
+    std::string                            dependsOn; // id of the toggle this control acts under; empty for none
+    std::string                            setting;   // the setting a host writes (see ControlSeed)
+    std::string                            element;   // the key of that setting's map, for a gain element
+    std::vector<std::string>               choices;   // the enumerator name of each option
+    std::string                            reading;   // the Status value that states what the device holds (see ControlSeed)
 
     friend bool operator==(const ControlDesc&, const ControlDesc&) = default;
 };
@@ -237,6 +235,13 @@ inline ControlDesc controlFromSeed(const ControlSeed& d) {
     c.sessionOnly        = d.sessionOnly;
     c.appliesAt          = d.appliesAt;
     c.anyInRange         = d.anyInRange;
+    c.dependsOn          = d.dependsOn != nullptr ? d.dependsOn : "";
+    c.setting            = d.setting != nullptr ? d.setting : "";
+    c.element            = d.element != nullptr ? d.element : "";
+    if (d.choices != nullptr && d.nOptions > 0) {
+        c.choices.assign(d.choices, d.choices + d.nOptions);
+    }
+    c.reading = d.reading != nullptr ? d.reading : "";
     return c;
 }
 
@@ -247,7 +252,7 @@ inline ControlDesc controlFromSeed(const ControlSeed& d) {
         descriptor's default. A descriptor stating no usable domain, max below min, leaves the
         value alone rather than collapsing it.
     trap: std::clamp answers NaN for NaN, neither comparison holding, so a stored value read
-        back as one reaches a family's setControl and its device call unbounded. The default is
+        back as one reaches a family's settings hook and its device call unbounded. The default is
         the one value in the domain that every descriptor carries.
     trap: an enum's domain is its option count, and not min and max. A descriptor built field by
         field that names its options and leaves the range alone has hi < lo false at 0 and 0, so
@@ -258,7 +263,7 @@ inline ControlDesc controlFromSeed(const ControlSeed& d) {
     why: a device parameter whose legal domain moves with the sample rate states the domain in
         force, so a value stored under one rate cannot reach the device under another that
         cannot carry it. This is the arithmetic; each family's describeControls() states the
-        domain and each family's setControl() applies the same bound at the device. A stored
+        domain and each family's settings hook applies the same bound at the device. A stored
         value outlives the state it was stored under, so the bound belongs wherever such a value
         is read as well as where it is written.
     verified-by: controls.bandwidth-ceiling-per-rate
@@ -293,14 +298,25 @@ inline std::vector<ControlDesc> controlsFromSeeds(std::span<const ControlSeed> s
     return out;
 }
 
+/*| contract: the readings that state the value the device holds for a setting while the block
+        runs, each named current_ and the setting's key: the rate, the tune and the analog
+        filter. A setting keeps the value set.
+*/
+inline constexpr const char* kCurrentSampleRateSensor = "current_sample_rate";
+inline constexpr const char* kCurrentFrequencySensor  = "current_frequency";
+inline constexpr const char* kCurrentBandwidthSensor  = "current_bandwidth";
+
 /*| role: the ids of the two descriptors every device block states beside its device's own
         controls: the sample rate and the center frequency, both in hertz.
     contract: SAMPLE_RATE is a list whose entries are the family's rate ladder, anyInRange
         where the device takes every rate between min and max. FREQUENCY is a range whose min
         and max are the outer ends of the coverage, with ranges carrying the spans where there
-        are several. Each default is the family's default setting. A write of either through
-        the control property stages the block's sample_rate or frequency setting, and the block
-        applies it as it applies any setting write.
+        are several. Each default is the family's default setting. Where a host sets either,
+        it writes the block's sample_rate or frequency setting, which the descriptor names, and
+        a block that states the rate and the tune it holds names current_sample_rate and
+        current_frequency as their readings.
+        A monitor or a fixed-rate unit fixes or follows the two, states them as Status values a
+        host reads through get(), and names no setting in either descriptor.
     why: a program that holds no block type reads the rate ladder and the coverage from the
         surface, as it reads every other control, rather than from the family's static calls.
 */
@@ -310,8 +326,8 @@ inline constexpr const char* kFrequencyControl  = "FREQUENCY";
 /*| role: the id of the descriptor a source states where its unit has an automatic gain mode.
     contract: a toggle whose default is the gain_mode the block holds. A family whose unit has
         no automatic mode states no such descriptor, so its presence in a surface says whether
-        the mode exists. A write through the control property stages the block's gain_mode
-        setting.
+        the mode exists. A host writes the mode through the block's gain_mode setting, which
+        the descriptor names.
 */
 inline constexpr const char* kGainModeControl = "GAIN_MODE";
 
@@ -326,6 +342,7 @@ inline ControlDesc gainModeControl(bool on) {
     c.step     = 1.0;
     c.defValue = on ? 1.0 : 0.0;
     c.isGain   = false;
+    c.setting  = "gain_mode";
     return c;
 }
 
@@ -333,7 +350,7 @@ inline ControlDesc gainModeControl(bool on) {
         span marks a device that takes every rate inside it, and min and max are then that
         span; without one they are the ends of the ladder.
 */
-inline ControlDesc sampleRateControl(std::vector<double> ladderHz, double defaultHz, std::optional<std::pair<double, double>> anyWithinHz = std::nullopt) {
+inline ControlDesc sampleRateControl(std::vector<double> ladderHz, double defaultHz, std::optional<std::pair<double, double>> anyWithinHz, bool statesReading) {
     ControlDesc c;
     c.id         = kSampleRateControl;
     c.label      = "Sample rate";
@@ -345,6 +362,8 @@ inline ControlDesc sampleRateControl(std::vector<double> ladderHz, double defaul
     c.listValues = std::move(ladderHz);
     c.defValue   = defaultHz;
     c.isGain     = false;
+    c.setting    = "sample_rate";
+    c.reading    = statesReading ? kCurrentSampleRateSensor : "";
     return c;
 }
 
@@ -352,7 +371,7 @@ inline ControlDesc sampleRateControl(std::vector<double> ladderHz, double defaul
         and the default center. min and max are the lowest and the highest end; ranges holds the
         spans, sorted, where there are several.
 */
-inline ControlDesc frequencyControl(std::span<const std::pair<double, double>> coverageHz, double defaultHz) {
+inline ControlDesc frequencyControl(std::span<const std::pair<double, double>> coverageHz, double defaultHz, bool statesReading) {
     ControlDesc c;
     c.id       = kFrequencyControl;
     c.label    = "Frequency";
@@ -360,6 +379,8 @@ inline ControlDesc frequencyControl(std::span<const std::pair<double, double>> c
     c.kind     = 0;
     c.defValue = defaultHz;
     c.isGain   = false;
+    c.setting  = "frequency";
+    c.reading  = statesReading ? kCurrentFrequencySensor : "";
     if (coverageHz.empty()) {
         return c;
     }
@@ -378,39 +399,28 @@ inline ControlDesc frequencyControl(std::span<const std::pair<double, double>> c
 
 /*| contract: append SAMPLE_RATE and FREQUENCY to a surface, each where the family states
         something for it: a ladder with at least one rate, a coverage with at least one span.
+        statesReadings names current_sample_rate and current_frequency as their readings, for
+        a block that states them.
 */
 inline void appendRateAndFrequency(std::vector<ControlDesc>& surface, std::vector<double> ladderHz, double defaultRateHz, std::optional<std::pair<double, double>> anyWithinHz, std::span<const std::pair<double, double>> coverageHz,
-                                   double defaultFrequencyHz) {
+                                   double defaultFrequencyHz, bool statesReadings) {
     if (!ladderHz.empty()) {
-        surface.push_back(sampleRateControl(std::move(ladderHz), defaultRateHz, anyWithinHz));
+        surface.push_back(sampleRateControl(std::move(ladderHz), defaultRateHz, anyWithinHz, statesReadings));
     }
     if (!coverageHz.empty()) {
-        surface.push_back(frequencyControl(coverageHz, defaultFrequencyHz));
+        surface.push_back(frequencyControl(coverageHz, defaultFrequencyHz, statesReadings));
     }
 }
 
-/*| role: the ids of the readings a block states from its own state and the filter it
-        holds, beside the readings of its device.
-    contract: the stream state is one of the words below. good is true for streaming alone,
-        so a caller reads whether the device is up from that flag. A source states it under
-        rx_stream_state and a sink under tx_stream_state. The analog bandwidth is the width
-        of the analog filter in force, in hertz, stated by a source whose family states one
-        and absent from every other.
-    contract: every source states rx_dropped_samples, the samples this host lost since the
-        stream started, on a glance row, and then rx_dropped_markers, the tags its output
-        port had no room for, on a detail row. Both are counts and read good.
+/*| role: the keys of the Status values a block states from its own state, which a host reads
+        through get().
+    contract: stream_state is one of the words below. dropped_samples counts the samples this
+        host lost since the stream started, and dropped_markers the tags its output port had no
+        room for.
 */
-inline constexpr const char* kStreamStateReading     = "rx_stream_state";
-inline constexpr const char* kTxStreamStateReading   = "tx_stream_state";
-inline constexpr const char* kAnalogBandwidthReading = "rx_analog_bandwidth";
-inline constexpr const char* kDroppedSamplesReading  = "rx_dropped_samples";
-inline constexpr const char* kDroppedMarkersReading  = "rx_dropped_markers";
-
-/*| contract: the id of the reading a block that answers the sensors property from a cache adds
-        to a whole answer made before a whole sweep has landed. Such an answer carries the brief
-        readings, and a later whole request receives the whole set.
-*/
-inline constexpr const char* kSensorsWholePendingReading = "sensors_whole_pending";
+inline constexpr const char* kStreamStateSensor      = "stream_state";
+inline constexpr const char* kDroppedSamplesSensor   = "dropped_samples";
+inline constexpr const char* kDroppedMarkersSensor   = "dropped_markers";
 
 /*| contract: the words of the stream state. stopped, the block holds no stream: it has not
         started, or it has stopped. starting, the block is running and its start has not yet
@@ -425,31 +435,6 @@ inline constexpr const char* kStreaming = "streaming";
 inline constexpr const char* kPaused    = "paused";
 inline constexpr const char* kFailed    = "failed";
 } // namespace stream_state
-
-// The analog bandwidth reading, the width in whole hertz followed by the unit.
-inline SensorReading analogBandwidthReading(double hz) { return {.id = kAnalogBandwidthReading, .label = "Analog bandwidth", .value = std::format("{:.0f} Hz", hz), .good = true, .brief = true}; }
-
-// The dropped samples reading, a glance row.
-inline SensorReading droppedSamplesReading(std::uint64_t samples) { return {.id = kDroppedSamplesReading, .label = "Dropped samples", .value = std::format("{}", samples), .good = true, .brief = true}; }
-
-// The lost markers reading, a detail row.
-inline SensorReading droppedMarkersReading(std::size_t markers) { return {.id = kDroppedMarkersReading, .label = "Lost markers", .value = std::format("{}", markers), .good = true, .brief = false}; }
-
-/*| contract: the analog bandwidth a reading set states, in hertz, and nothing where the set
-        carries no such reading or its value does not start with a number.
-*/
-inline std::optional<double> analogBandwidthIn(std::span<const SensorReading> readings) {
-    const auto it = std::ranges::find_if(readings, [](const SensorReading& r) { return r.id == kAnalogBandwidthReading; });
-    if (it == readings.end()) {
-        return std::nullopt;
-    }
-    double     hz  = 0.0;
-    const auto end = it->value.data() + it->value.size();
-    if (const auto parsed = std::from_chars(it->value.data(), end, hz); parsed.ec != std::errc{}) {
-        return std::nullopt;
-    }
-    return hz;
-}
 
 } // namespace capture
 

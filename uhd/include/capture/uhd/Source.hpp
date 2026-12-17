@@ -14,8 +14,10 @@
 #include <gnuradio-4.0/thread/thread_pool.hpp>
 
 #include <capture/common/ControlDesc.hpp>
+#include <capture/common/Properties.hpp>
 #include <capture/common/Source.hpp>
 #include <capture/uhd/Device.hpp>
+#include <capture/uhd/Radio.hpp>
 
 #include <uhd/device.hpp>
 #include <uhd/exception.hpp>
@@ -56,118 +58,64 @@
 
 namespace capture::uhd {
 
-/*| role: the sensor readings a running source answers the sensors property with, and the thread
-        of the source's own that refreshes them.
-    contract: answer(kind) returns at once and queues a sweep of that kind on the cache's
-        thread; a request for a kind already queued and not begun replaces it. Every sweep merges
-        into one held set by id, so each reading held is the newest any sweep brought. An answer
-        of either kind is the held set, whole-only readings included. The kind names the sweep
-        the answer queues. A whole answer before any whole sweep has landed carries the brief
-        readings and states the whole set pending. fill(kind) runs one sweep on the calling
-        thread, merges what it read, and answers whether the sweep answered. start() takes the
-        sweep and runs the thread. stop() drops a queued sweep, waits for a running one, joins
-        the thread and empties the cache.
-    invariant: no sweep runs inside answer(). The held set moves in and out under the mutex of a
-        Snapshot, which no sweep holds. One fill runs at a time, so the sweeps merge in the order
-        they ran.
-    why: a sensors answer holds the block's stream while it is made, and a whole sweep waits
-        up to a second for a disciplined oscillator's epoch-time sensor.
-    trap: a whole answer that kept the whole sweep's rows apart would carry lock readings one
-        whole sweep old over a brief sweep's newer ones, and a reader comparing successive
-        answers would see a lock lost and found again.
-    trap: a brief answer that left out the whole-only readings would hold a whole sweep's epoch
-        time back until the next whole request. A reader that asks for the whole set every
-        fourth time would receive that time three requests late.
-    verified-by: controls.uhd-a-sensors-read-answers-from-the-cache
-*/
-class SensorCache {
-public:
-    using Sweep = std::function<bool(std::vector<SensorReading>&, SensorSweep)>;
-
-    struct Answer {
-        std::vector<SensorReading> readings;
-        bool                       wholePending = false;
-    };
-
-    void start(std::string_view blockName, Sweep sweep) {
-        _worker.stop();
-        _sweep = std::move(sweep);
-        _worker.start("uhdsens", blockName);
-    }
-
-    void stop() {
-        _worker.stop();
-        _values.publish({});
-    }
-
-    bool fill(SensorSweep kind) {
-        std::lock_guard            sweeping(_sweepMutex);
-        std::vector<SensorReading> out;
-        if (!_sweep || !_sweep(out, kind)) {
-            return false;
-        }
-        Values held = _values.read();
-        for (SensorReading& r : out) {
-            const auto at = std::ranges::find(held.rows, r.id, &SensorReading::id);
-            if (at == held.rows.end()) {
-                held.rows.push_back(std::move(r));
-            } else {
-                *at = std::move(r);
-            }
-        }
-        held.haveWhole = held.haveWhole || kind == SensorSweep::Full;
-        _values.publish(std::move(held));
-        return true;
-    }
-
-    [[nodiscard]] Answer answer(SensorSweep kind) {
-        const Values held = _values.read();
-        _worker.post(kind == SensorSweep::Full ? kWholeKey : kBriefKey, [this, kind] { std::ignore = fill(kind); });
-        return {.readings = held.rows, .wholePending = kind == SensorSweep::Full && !held.haveWhole};
-    }
-
-private:
-    struct Values {
-        std::vector<SensorReading> rows;
-        bool                       haveWhole = false;
-    };
-    static constexpr int kBriefKey = 0;
-    static constexpr int kWholeKey = 1;
-
-    Snapshot<Values> _values;
-    std::mutex       _sweepMutex; // one fill at a time, so the sweeps merge in the order they ran
-    Sweep            _sweep;
-    ControlWorker    _worker;
-};
-
 /*| role: the receive block for Ettus USRP radios over libuhd, at the head of a chain. It
         streams one or two device channels and states a control surface read from the open
         unit.
     contract: out carries the first channel the channels setting lists and out2 the second.
         The first block of a stream carries gr:sample_rate and gr:frequency, the rate and the
-        frequency in force. A block carries the timing tag named trigger_name where
-        tag_interval has passed, stamped with the time the device stamped its first sample. The first block after a gap carries gr:rx_overflow with the
+        frequency in force. A block carries the timing tag named time_tag_name where
+        time_tag_interval has passed, stamped with the time the device stamped its first sample. The first block after a gap carries gr:rx_overflow with the
         cause in rx_overflow_cause, and gr:n_dropped_samples where the stamps measure the
         shed. The first sample a retune reaches carries the new gr:frequency.
-    contract: frequency, frequency_correction, lo_offset, rx_gains, gain_mode and rx_antennae
-        reach a streaming device on the block's control thread, one write at a time in the
-        order given. sample_rate, channels, wire_format, master_clock_rate, clock_source and
-        time_source are fixed while the block runs, and a write of one is refused. subdev, the
-        three transport sizes and the thread placement are read by start() alone, and a write
-        applies at the next start. The three tag settings apply from the next block.
-    contract: droppedSamples() counts the samples the radio shed, from the stream's own
-        stamps. overflowEvents() counts the overflow reports, sequenceErrors() the packets the
-        link lost, and droppedTags() the tags the output port refused. Each counts from the
-        start of the stream.
-    trap: a control call that fails is a line on standard error, and the stream goes on. A
-        start failure ends the run. A stream that delivers nothing for at least 5 s ends the
+    contract: everything a host sets is a member of Settings, written through set() or a
+        settings message. frequency, frequency_correction and lo_offset reach a streaming device
+        on the block's control thread, one tune at a time in the order given; the gains, the
+        automatic gain mode, the connector, the filter, the corrections and device_time are
+        written by the settings hook on the consumer thread. A batch carrying one of those waits
+        on that thread behind a tune in flight, about 100 ms on a B205mini, and the receive
+        waits with it. device_parameter, sample_rate, channels, wire_format, master_clock_rate,
+        clock_source, time_source, subdev, the three transport sizes and the thread placement
+        carry gr::StoppedOnly, so core refuses a write of one while the block runs; start()
+        alone reads them. The three tag settings apply from the next block.
+    contract: frequency, gains, input, gain_mode, lo_offset, bandwidth and the two
+        corrections hold no entry or one entry per listed channel, each written to its
+        channel, and each element of gain_elements holds such a list. An empty list changes
+        nothing. After any gain write the hook assigns gains and gain_elements from what the
+        device holds.
+    contract: the readings a host reads are members of Status, published and never assigned:
+        the stream state, the loss counts from the start of the stream, the transport, the
+        filter, the unit and its sensors.
+    trap: a key the device refuses fails at the set() that wrote it, and a tune the device
+        refuses is published beside the request with the refusal as the reason. A start failure
+        ends the run. A stream that delivers nothing for at least 5 s ends the
         block with an error.
     invariant: the consumer thread receives into the output edge and never waits on a device
         call another thread makes, apart from the clock offset read once a device-clock set
         latches. _ctrlMutex serializes the control calls. A sensor sweep does not hold it
         across its device reads.
-    invariant: start() owns the device handle alone, and _deviceUp stays false until its last
-        line. Every holder after that line takes _ctrlMutex and tests _deviceUp under it.
+    invariant: _deviceUp stays false until start() has started the stream, ahead of its
+        threads. Every holder after that store takes _ctrlMutex and tests _deviceUp under it.
+        Until then start() alone uses the device handle.
+    invariant: start() keeps the handle it opened in a local, takes _startMutex, tests for a
+        stop and only then stores the handle in _usrp under _ctrlMutex. It holds the mutex
+        through its write of streaming. stop() raises _stopping and passes _startMutex ahead
+        of its teardown, so from the open on a stop waits for the start, and the last state
+        word is the stop's. The reference wait polls _stopping: a stop ends it within one
+        poll, and the start then releases the device and returns.
+    invariant: _startMutex is taken ahead of _teardownMutex, _sensorMutex and _ctrlMutex,
+        in that order, and never with one of them held. stop() holds none while it passes.
+        hardwareTeardown() does not pass it: a start that fails calls the teardown with the
+        mutex held.
+    trap: a stop on a second thread during multi_usrp::make runs beside the open, while the
+        block holds no handle: the start then releases the handle it opened. A scheduler
+        runs its stop sweep and its start sweep under one mutex, and its stop reaches the
+        block once start() has returned. A lifecycle Set at the block's own
+        message port is such a stop where a second thread calls the scheduler's
+        processScheduledMessages() during the start: with no worker running, that call
+        handles each block's messages on the calling thread, under no mutex of the sweeps. A
+        host never makes that call from a second thread between its request to start the
+        scheduler and the return of that request, and never writes a lifecycle change to a
+        block's port: it changes the scheduler's state, whose sweeps hold the mutex.
     why: a USRP has no fractional-ppm register. frequency_correction is therefore applied as a
         scaled tune through capture::correctedTuneHz. A positive setting says the reference
         runs fast.
@@ -177,8 +125,7 @@ struct Source : gr::Block<Source> {
     using Description = gr::Doc<R"(USRP source via libuhd.
 fc32 host samples over the sc16 or sc8 wire format. out carries the first device channel the
 channels setting lists, and out2 the second where it lists two; out2 may stay unconnected.
-The device list asks libuhd with use_dpdk=1 where CAPTURE_UHD_USE_DPDK is set in the
-environment.)">;
+The device list asks libuhd with the empty hint; a radio reached only through DPDK is not listed.)">;
 
     gr::PortOut<std::complex<float>>               out;
     gr::PortOut<std::complex<float>, gr::Optional> out2;
@@ -195,114 +142,240 @@ environment.)">;
     static constexpr auto attributes = gr::block::describe(1U, gr::block::labels::family(kDevice, "USRP radios driven through libuhd."),
         gr::block::labels::role::source, gr::block::labels::holds::device, gr::block::labels::ingests::rf, gr::block::labels::ingests::time);
 #endif
-    gr::Annotated<std::string, "device", gr::Visible, gr::Doc<"informational; \"uhd\"">>                          device = std::string(kDevice);
-    gr::Annotated<std::string, "device_parameter", gr::Visible, gr::Doc<"UHD addr kwargs; serial=<s>,type=b200">> device_parameter;
-    gr::Annotated<double, "sample_rate", gr::Unit<"Hz">, gr::Visible, gr::Doc<"requested rate (snapped by UHD)">>  sample_rate = kDefaultRateHz;
-    gr::Annotated<std::vector<double>, "frequency", gr::Unit<"Hz">, gr::Visible, gr::Doc<"center frequency">>     frequency = std::vector<double>{kDefaultFrequencyHz};
-    gr::Annotated<std::vector<double>, "rx_gains", gr::Unit<"dB">, gr::Visible, gr::Doc<"overall RX gain">>       rx_gains  = std::vector<double>{35.0};
-    gr::Annotated<bool, "gain_mode", gr::Doc<"hardware AGC on/off">>                             gain_mode = false;
-    gr::Annotated<double, "frequency_correction", gr::Unit<"ppm">, gr::Doc<"applied as a scaled tune">>           frequency_correction = 0.0;
-    /*| contract: the RF frontend tunes this far from the center, and the digital converter
-            shifts the band back. A positive offset puts the frontend above the center. The LO
-            spur then sits off the center by the offset. Zero lets UHD place the frontend. Each
-            tune bounds the offset to half the rate in force either side. The analog filter the
-            start sets from the rate widens by twice the offset in force. A change retunes the
-            running stream. A start whose tune the coverage refuses fails. A later tune the
-            coverage refuses keeps the earlier offset in force, and the setting keeps the
-            request. The LO_OFFSET control writes this setting.
-        verified-by: controls.uhd-a-changed-lo-offset-retunes
-        verified-by: controls.uhd-the-lo-offset-control-writes-through-its-setting
-        verified-by: uhd.lo-offset-setting-moves-the-receive-frontend
-    */
-    gr::Annotated<double, "lo_offset", gr::Unit<"Hz">, gr::Doc<"RF frontend offset from the center">> lo_offset = 0.0;
-    gr::Annotated<std::vector<std::string>, "rx_antennae", gr::Doc<"receive connector per listed channel, or one for all">> rx_antennae;
-    gr::Annotated<bool, "emit_timing_tags", gr::Doc<"emit wall-clock timing tags">>                               emit_timing_tags = true;
-    gr::Annotated<float, "tag_interval", gr::Unit<"s">, gr::Doc<"minimum interval between timing tags">>          tag_interval     = 1.0f;
-    gr::Annotated<std::string, "trigger_name", gr::Doc<"tag trigger_name">>                                       trigger_name     = std::string("SDR_WALLCLOCK");
-    /*| contract: start() writes it before it reads the control surface and builds the streamer.
-        verified-by: uhd.receive-side
-    */
-    gr::Annotated<std::string, "subdev", gr::Doc<"receive frontend as a subdevice spec, 'A:B'; empty keeps the device's">> subdev;
-    /*| contract: one streamer carries the device channels listed, the first on out and the
-            second on out2, and both start at one device time. A start refuses, before it opens
-            the device, a list of no channel or of three, a channel listed twice, and a
-            connected out2 with one channel listed. It refuses after the open a channel the
-            device does not offer under the subdevice spec in force.
-        contract: the sample rate, the frequency, the gain, the automatic gain mode, the
-            filter and the two corrections apply to every listed channel alike, and the first
-            channel answers every read-back and the surface. rx_antennae names a connector per
-            listed channel in the same order, and a single name applies to all of them.
-        why: a B210's two receive chains share one local oscillator and one converter clock,
-            so a tune or a rate on one channel moves the other. The gain and the connector are
-            each chain's own.
-        verified-by: uhd.two-channels-align
-        verified-by: controls.uhd-a-channel-list-is-checked-before-the-open
-    */
-    gr::Annotated<std::vector<gr::Size_t>, "channels", gr::Doc<"device channels streamed on out and out2">> channels = std::vector<gr::Size_t>{0U};
-    gr::Annotated<std::string, "wire_format", gr::Doc<"'sc16' or 'sc8'">>                                         wire_format       = std::string("sc16");
-    gr::Annotated<std::string, "clock_source", gr::Doc<"reference to discipline the device by; empty keeps its own">> clock_source;
-    gr::Annotated<std::string, "time_source", gr::Doc<"source of the timing edge; empty keeps its own">>              time_source;
-    gr::Annotated<double, "master_clock_rate", gr::Unit<"Hz">, gr::Doc<"0 lets UHD choose">>                      master_clock_rate = 0.0;
-    gr::Annotated<double, "recv_frame_size", gr::Unit<"B">, gr::Doc<"0 lets UHD choose">>                         recv_frame_size   = 0.0;
-    /*| contract: zero leaves the transport's depth to UHD. The depth is num_recv_frames times
-            the streamer's frame, over the rate, and the reading rx_transport_depth states it at
-            the rate in force.
-        trap: UHD's own 16 frames on a B2xx cover 0.53 ms at 61.44 MS/s.
-    */
-    gr::Annotated<double, "num_recv_frames", gr::Doc<"receive frames; 0 lets UHD choose (B2xx 16, N2xx 32)">>      num_recv_frames   = 0.0;
-    gr::Annotated<double, "recv_buff_size", gr::Unit<"B">, gr::Doc<"socket buffer bytes; 0 lets UHD choose (N2xx 50e6)">> recv_buff_size = 0.0;
-    /*| contract: where the receive thread runs. Unset, the thread keeps what the system gives
-            it. capture::threading::placeOwnThread states the scale; a placement the system
-            refuses is a line on standard error.
-        verified-by: threading.an-asked-placement-is-applied-or-named
-        verified-by: controls.uhd-thread-placement-is-the-callers
-    */
-    gr::Annotated<double, "thread_priority", gr::Doc<"receive thread real-time priority, 0 to 1; 0 keeps the system's">> thread_priority = 0.0;
-    gr::Annotated<double, "cpu", gr::Doc<"receive thread's processor; -1 keeps the system's choice">>             cpu               = -1.0;
+    struct Settings {
+        gr::Annotated<std::string, gr::Visible, gr::StoppedOnly, gr::Doc<"UHD addr kwargs; serial=<s>,type=b200">> device_parameter;
+        gr::Annotated<double, gr::Unit<"Hz">, gr::Visible, gr::StoppedOnly, gr::Doc<"requested rate (snapped by UHD)">> sample_rate = kDefaultRateHz;
+        gr::Annotated<std::vector<double>, gr::Unit<"Hz">, gr::Visible, gr::Doc<"center frequency, per channel or one on a B2xx">> frequency = std::vector<double>{kDefaultFrequencyHz};
+        gr::Annotated<std::vector<double>, gr::Unit<"dB">, gr::Visible, gr::Doc<"overall RX gain per listed channel">> gains  = std::vector<double>{35.0};
+        /*| contract: the gain of each element the open unit names, in dB, keyed by the name UHD
+                gives it, as a list of one entry per listed channel, each written to its
+                channel. An entry is written after the overall gain of the same batch, so the
+                element ends on the value given. Each value is bounded to the element's range.
+                After any gain write the hook assigns this map and gains from what the device
+                holds, since UHD moves the overall gain with an element and the elements with
+                the overall gain.
+            verified-by: controls.uhd-an-element-gain-is-written-through-its-setting
+        */
+        gr::Annotated<gr::property_map, gr::Doc<"gain per element the unit names, a list per channel, in dB">> gain_elements;
+        gr::Annotated<std::vector<bool>, gr::Doc<"hardware AGC per listed channel">>                       gain_mode = std::vector<bool>{false};
+        gr::Annotated<double, gr::Unit<"ppm">, gr::Doc<"applied as a scaled tune">>                         frequency_correction = 0.0;
+        /*| contract: the RF frontend tunes this far from the center, and the digital converter
+                shifts the band back. A positive offset puts the frontend above the center. The LO
+                spur then sits off the center by the offset. Zero lets UHD place the frontend. Each
+                tune bounds the offset to half the rate in force either side. The analog filter the
+                start sets from the rate widens by twice the offset in force. A change retunes the
+                running stream. A start whose tune the coverage refuses fails. A later tune the
+                coverage refuses keeps the earlier offset in force, and the setting keeps the
+                request. The LO_OFFSET control names this setting.
+            verified-by: uhd.lo-offset-setting-moves-the-receive-frontend
+        */
+        gr::Annotated<std::vector<double>, gr::Unit<"Hz">, gr::Doc<"RF frontend offset from the center; one entry on a B2xx">> lo_offset = std::vector<double>{0.0};
+        gr::Annotated<std::vector<std::string>, gr::Doc<"receive connector per listed channel">> input;
+        /*| contract: the analog filter width. Zero lets the filter follow the rate and the LO
+                offset, as the start sets it; a width outside the range the open unit states is
+                refused. The setting keeps the width set, and current_bandwidth states the width
+                the device settled on.
+            verified-by: controls.uhd-the-check-refuses-what-the-unit-does-not-take
+        */
+        gr::Annotated<std::vector<double>, gr::Unit<"Hz">, gr::Doc<"analog filter width; one entry on a B2xx; 0 follows the rate">> bandwidth = std::vector<double>{0.0};
+        /*| contract: the frontend's automatic DC offset and IQ balance corrections, one entry per
+                listed channel. Written only where the open unit's property tree carries the
+                enable; a unit without one keeps the value set and writes nothing, and the
+                descriptor is absent.
+        */
+        gr::Annotated<std::vector<bool>, gr::Doc<"automatic DC offset correction, per channel or one on a B2xx">>     dc_offset_correction  = std::vector<bool>{true};
+        gr::Annotated<std::vector<bool>, gr::Doc<"automatic IQ balance correction, per channel or one on a B2xx">>    iq_balance_correction = std::vector<bool>{true};
+        /*| contract: timing tags taken from the device clock rather than the host's. Turning it
+                on sets the device clock, as setDeviceTimeLocked states, at the start or at once.
+            verified-by: uhd.device-time
+        */
+        gr::Annotated<bool, gr::Doc<"timing tags from the device clock; on sets that clock">>                 device_time = false;
+        gr::Annotated<bool, gr::Doc<"emit wall-clock timing tags">>                                         emit_time_tags = true;
+        gr::Annotated<float, gr::Unit<"s">, gr::Doc<"minimum interval between timing tags">>                time_tag_interval     = 1.0f;
+        gr::Annotated<std::string, gr::Doc<"tag time_tag_name">>                                             time_tag_name     = std::string("SDR_WALLCLOCK");
+        /*| contract: start() writes it before it reads the control surface and builds the streamer.
+            verified-by: uhd.receive-side
+        */
+        gr::Annotated<std::string, gr::StoppedOnly, gr::Doc<"receive frontend as a subdevice spec, 'A:B'; empty keeps the device's">> subdev;
+        /*| contract: one streamer carries the device channels listed, the first on out and the
+                second on out2, and both start at one device time. The check refuses a list of no
+                channel or of three and a channel listed twice; a start refuses a connected out2
+                with one channel listed, and after the open a channel the device does not offer
+                under the subdevice spec in force.
+            contract: frequency, gains, input, gain_mode, lo_offset, bandwidth, the two
+                corrections and each element of gain_elements hold one entry per listed channel
+                in the same order, and each entry is written to its channel; the check refuses a
+                list of another length but none. On a read B200, B210, B200mini, B205mini or B206mini,
+                frequency, lo_offset, bandwidth and the two corrections hold one entry, which
+                every channel takes. The sample rate and the clocks apply to the unit. The first
+                channel answers the surface; out2's gr:frequency is the second channel's.
+            trap: a B210's two receive chains share one local oscillator and one converter
+                clock, and UHD's AD936x driver sets the filter and the two corrections for the
+                direction, which is why those take one entry there. Each channel's frequency
+                and filter are read back after the write and the settings state what each
+                channel holds. The gain, the automatic gain and the connector are each chain's
+                own.
+            verified-by: uhd.two-channels-align
+            verified-by: controls.uhd-a-channel-list-is-checked-before-the-open
+        */
+        gr::Annotated<std::vector<gr::Size_t>, gr::StoppedOnly, gr::Doc<"device channels streamed on out and out2">> channels = std::vector<gr::Size_t>{0U};
+        gr::Annotated<std::string, gr::StoppedOnly, gr::Doc<"'sc16' or 'sc8'">>                             wire_format       = std::string("sc16");
+        gr::Annotated<std::string, gr::StoppedOnly, gr::Doc<"reference to discipline the device by; empty keeps its own">> clock_source;
+        gr::Annotated<std::string, gr::StoppedOnly, gr::Doc<"source of the timing edge; empty keeps its own">> time_source;
+        gr::Annotated<double, gr::Unit<"Hz">, gr::StoppedOnly, gr::Doc<"0 lets UHD choose">>                master_clock_rate = 0.0;
+        /*| contract: on a B2xx with no num_recv_frames, as a setting or a device-string key, the
+                source opens 20 ms of frames at the rate asked for, at most 4 MiB of them (17 ms at
+                61.44 MS/s), in frames of a millisecond up to 4086 samples unless recv_frame_size is
+                given; every other unit keeps UHD's sizes. A count given leaves the frame to UHD; a
+                frame given gets a count of 20 ms of it, never fewer samples than UHD's own 16
+                frames of 2040. transport_depth states the frames in use.
+            trap: UHD's own 16 frames on a B2xx cover 0.53 ms at 61.44 MS/s.
+            verified-by: uhd.a-b2xx-opens-with-the-transport-of-the-rule
+        */
+        gr::Annotated<double, gr::Unit<"B">, gr::StoppedOnly, gr::Doc<"receive frame bytes; 0: the B2xx rule or UHD's">>    recv_frame_size = 0.0;
+        gr::Annotated<double, gr::StoppedOnly, gr::Doc<"receive frames; 0: the B2xx rule or UHD's (N2xx 32)">>               num_recv_frames = 0.0;
+        gr::Annotated<double, gr::Unit<"B">, gr::StoppedOnly, gr::Doc<"socket buffer bytes; 0 lets UHD choose (N2xx 50e6)">> recv_buff_size  = 0.0;
+        /*| contract: where the receive thread runs. Unset, the thread keeps what the system gives
+                it. capture::threading::placeOwnThread states the scale; a placement the system
+                refuses is a line on standard error.
+            verified-by: threading.an-asked-placement-is-applied-or-named
+        */
+        gr::Annotated<double, gr::StoppedOnly, gr::Doc<"receive thread real-time priority, 0 to 1; 0 keeps the system's">>   thread_priority = 0.0;
+        gr::Annotated<double, gr::StoppedOnly, gr::Doc<"receive thread's processor; -1 keeps the system's choice">>          cpu             = -1.0;
 
-    GR_MAKE_REFLECTABLE(Source, out, out2, device, device_parameter, sample_rate, frequency, rx_gains, gain_mode, frequency_correction, lo_offset, rx_antennae, emit_timing_tags, tag_interval, trigger_name, subdev, channels, wire_format, clock_source, time_source, master_clock_rate, recv_frame_size, num_recv_frames, recv_buff_size, thread_priority, cpu);
+        GR_MAKE_REFLECTABLE(Settings, device_parameter, sample_rate, frequency, gains, gain_elements, gain_mode, frequency_correction, lo_offset, input, bandwidth, dc_offset_correction,
+                            iq_balance_correction, device_time, emit_time_tags, time_tag_interval, time_tag_name, subdev, channels, wire_format, clock_source, time_source, master_clock_rate, recv_frame_size,
+                            num_recv_frames, recv_buff_size, thread_priority, cpu);
+    } settings;
+
+    /*| contract: the readings a host reads through get(). stream_state is a word of
+            stream_state. dropped_samples counts the samples the radio shed, from the stream's
+            own stamps; overflows the overflow reports, sequence_errors the packets the link
+            lost, and dropped_markers the tags the output port refused, each from the start of
+            the stream. edge_waits counts the receive loop's waits for room, edge_wait_time and
+            edge_wait_longest their total and longest in seconds, and overflows_after_wait the
+            overflows that followed one; transport_depth holds the samples of one channel the
+            transport frames hold and socket_buffer the socket buffer's bytes, as
+            TransportDepth's framesReading() and bufferReading() state them;
+            current_bandwidth the filter the device settled on, NaN before a read.
+            publishUnitFacts states the unit's facts. Each device sensor of kUnitSensorIds holds
+            the newest reading of the unit as publishSensorReadings types it, lo_locked a list
+            of lock words and rssi a list of numbers, one per running channel in order, each
+            the empty list on a frontend that lists no such sensor, and
+            board_sensors every other reading of the unit by its id. A reading the unit did not
+            state reads NaN, unread or empty. Each of them, the transport and the filter read
+            so before the first start, from the entry of a start until the stream states them
+            and from a stop on, and lo_locked and rssi the empty list from the entry of a
+            start until the open has read the unit and from a stop on, as publishNotStated()
+            leaves them. link_speed reads NaN until an open has read a unit that states it.
+            current_sample_rate, current_frequency and current_lo_offset state the rate, the
+            tune and the LO offset the device holds while the block runs, the two lists one
+            entry per listed channel, the LO offset as the RF LO's distance from the center.
+            Each states the device's own figure, with the reason where that figure lies further
+            than kReadingToleranceHz (0.5 Hz) from the value set, and a refused retune's reason
+            always; each reads not stated from the entry of a start to the open and from a
+            stop on. radio is the block's static description, a
+            YAML text.
+        frame: start() and stop() publish the stream state and the model, the consumer thread
+            the counts and the descriptions once a second and at a gap, and the sensor thread
+            device sensors after each sweep: a brief sweep each second and a whole one every
+            ten. start() and the control thread's retune publish the current_ readings, and
+            start() publishes radio as publishRadio() states.
+        trap: no thread assigns a member here; every value goes out by publish().
+        verified-by: controls.uhd-states-its-readings-as-status,
+            controls.uhd-a-reading-carries-the-device-figure-and-its-reason-past-the-tolerance
+    */
+    struct Status {
+        std::string      stream_state    = std::string(stream_state::kStopped);
+        std::uint64_t    dropped_samples = 0U;
+        std::uint64_t    dropped_markers = 0U;
+        std::uint64_t    overflows       = 0U;
+        std::uint64_t    sequence_errors = 0U;
+        std::uint64_t    edge_waits = 0U;
+        double           edge_wait_time = 0.0, edge_wait_longest = 0.0;
+        std::uint64_t    overflows_after_wait = 0U;
+        double           transport_depth = description::kNotRead, socket_buffer = description::kNotRead;
+        double           current_bandwidth = description::kNotRead;
+        std::string      device_model, serial, firmware_version, fpga_version, frontend;
+        double           link_speed = description::kNotRead;
+        std::string      ref_locked = std::string(description::kUnread), mimo_locked = std::string(description::kUnread), gps_locked = std::string(description::kUnread),
+                         gpsdo = std::string(description::kUnread);
+        double           gps_time = description::kNotRead, gps_servo_state = description::kNotRead, gps_servo_health = description::kNotRead, gps_servo_tracking = description::kNotRead;
+        double           gps_phase_offset = description::kNotRead, time_last_pps = description::kNotRead, temp = description::kNotRead;
+        std::string      gps_servo, gps_gpgga, gps_gprmc;
+        std::vector<std::string> lo_locked;
+        std::vector<double> rssi;
+        gr::property_map board_sensors;
+        double              current_sample_rate = description::kNotRead;
+        std::vector<double> current_frequency;
+        std::vector<double> current_lo_offset;
+        std::string         radio = closedRadio();
+
+        GR_MAKE_REFLECTABLE(Status, stream_state, dropped_samples, dropped_markers, overflows, sequence_errors, edge_waits, edge_wait_time, edge_wait_longest, overflows_after_wait,
+                            transport_depth, socket_buffer, current_bandwidth, device_model, serial, firmware_version, fpga_version, frontend, link_speed, ref_locked, mimo_locked, gps_locked, gpsdo, gps_time, gps_servo_state, gps_servo_health,
+                            gps_servo_tracking, gps_phase_offset, time_last_pps, temp, gps_servo, gps_gpgga, gps_gprmc, lo_locked, rssi, board_sensors, current_sample_rate, current_frequency, current_lo_offset, radio);
+    } status;
+
+    GR_MAKE_REFLECTABLE(Source, out, out2, settings, status);
 
     ::uhd::usrp::multi_usrp::sptr _usrp;
     ::uhd::rx_streamer::sptr      _stream;
     mutable std::mutex          _ctrlMutex; // serializes every UHD control call
     std::mutex                  _teardownMutex; // one hardwareTeardown() owner at a time
     mutable std::mutex          _sensorMutex;   // one sensor sweep at a time; teardown takes it before it releases the device
+    std::mutex                  _startMutex;    // held by a start from behind its open through its write of streaming
+    std::atomic<bool>           _stopping{false}; // raised by a stop, lowered by the next start
     std::atomic<bool>           _deviceUp{false};
+    bool                        _hookSetUp = false; // the hook's alone, which core serializes
     ConsumerThread              _consumer; // receives from the streamer and publishes the samples
-    /*| frame: the thread the frequency, the gain, the automatic gain mode and the antenna reach
-            a streaming device on, one write at a time in the order the settings gave them. The
-            consumer thread stages each write here and goes back to its receive.
+    /*| frame: the thread a tune reaches a streaming device on, one at a time in the order the
+            settings gave them. The settings hook posts each tune here and goes back to the
+            receive.
         measured: a B205mini retune takes about 100 ms. Made on the consumer thread, 59 tunes at
             2 MS/s shed 2.8 s of signal behind 14 markers.
     */
     ControlWorker               _control;
-    /*| frame: the readings the sensors property answers with, and the thread that sweeps the
-            device for them. It runs from the start that opened the device to the teardown that
+    /*| frame: the sensor readings the device sensors of Status hold, and the thread that sweeps the device for
+            them. It runs from the start that opened the device to the teardown that
             releases it, beside the control thread.
     */
     SensorCache                 _sensorCache;
     static constexpr int        kControlFrequency = 0;
-    static constexpr int        kControlGain      = 1;
-    static constexpr int        kControlAgc       = 2;
-    static constexpr int        kControlAntenna   = 3;
     /*| frame: what the control thread hands back about one tune: the request's number, the
             frequency the tuner holds afterwards, and the device clock read after the tune
             returned, which a tune that moved nothing carries none of.
         invariant: every sample the device stamps after that reading was taken at the new
             frequency, so the frequency tag goes on the first of them and never before it.
     */
+    /*| role: one frequency tag of a receive: its offset in the block, the first channel's
+            frequency for out and the second channel's for out2.
+    */
+    struct FrequencyTag {
+        std::size_t offset   = 0UZ;
+        double      hz       = 0.0;
+        double      secondHz = std::numeric_limits<double>::quiet_NaN();
+    };
     struct TuneResult {
         std::uint64_t                      request = 0;
         double                             heldHz  = 0.0;
+        double                             heldSecondHz = std::numeric_limits<double>::quiet_NaN(); // the second listed channel's
         std::optional<::uhd::time_spec_t>  after;
     };
     std::mutex                  _tuneMutex; // guards _tuneResults between the two threads
     std::vector<TuneResult>     _tuneResults;
     std::atomic<std::uint64_t>  _tuneResultsPosted{0};
-    std::uint64_t               _tuneRequests = 0; // consumer thread: the number of the newest frequency request
+    std::atomic<std::uint64_t>  _tuneRequests{0}; // the number of the newest frequency request, posted by the hook
     std::atomic<int>            _retunesOpen{0};   // tunes begun whose frequency tag is not yet placed
     std::atomic<bool>           _streamDead{false}; // consumer saw a persistently dead stream
     std::atomic<std::uint64_t>  _overflows{0};
+    /*| frame: what the receive loop spent waiting for room on the output edge: the waits, the
+            nanoseconds it waited, the longest wait, and the overflow reports that came within
+            twice the transport's frames of samples after a wait.
+    */
+    std::atomic<std::uint64_t>  _edgeWaits{0};
+    std::atomic<std::uint64_t>  _edgeWaitNs{0};
+    std::atomic<std::uint64_t>  _edgeWaitMaxNs{0};
+    std::atomic<std::uint64_t>  _overflowsAfterWait{0};
     std::atomic<std::uint64_t>  _seqErrors{0}; // packets the link lost, the overflows UHD marks out of sequence
     /*| frame: the causes a gap marker names, and which kind the last counted hole was.
     */
@@ -361,30 +434,42 @@ environment.)">;
     */
     DeviceTruth              _openTruth;
     double                      _bwMinHz = 0.0, _bwMaxHz = 0.0; // analog filter range (read at start)
-    double                      _bwCurHz = 0.0;                 // what the filter holds, read at start and after every write
-    bool                        _filterFollowsRate = false;     // the start set the filter from the rate and no BANDWIDTH write moved it, guarded by _ctrlMutex
+    double                      _bwCurHz = 0.0;                 // what the first channel's filter holds, read at start and after every write
+    std::vector<double>         _bwEachHz;                      // what each listed channel's filter holds, guarded by _ctrlMutex
+    std::vector<double>         _bwAskedHz;                     // the bandwidth entry of each listed channel in force, 0 where it follows the rate, guarded by _ctrlMutex
+    bool                        _filterFollowsRate = false;     // the start set the filter from the rate, guarded by _ctrlMutex
     std::vector<std::pair<double, double>> _freqRanges;         // tuner coverage at the rate in force
     double                      _appliedFreqHz = 0.0;           // the frequency the tuner holds, in the frame a caller asks in
+    std::vector<double>         _appliedOthersHz;               // the same for each listed channel past the first, guarded by _ctrlMutex
     /*| frame: the request and the correction the frequency applier last worked from, guarded
-            by _ctrlMutex. A control path retunes from these.
-        trap: the settings drain rewrites the settings members on the consumer thread, under a
-            mutex no control path holds. A control path that reads frequency can read a vector
-            buffer the drain has freed.
+            by _ctrlMutex. A clock move at the start retunes from these.
+        trap: the settings hook rewrites the settings members on the consumer thread, under a
+            mutex the control thread does not hold, so the control thread works from these
+            copies and never reads frequency.
     */
     double                      _requestedFreqHz = 0.0;
+    std::vector<double>         _requestedOthersHz; // the request of each listed channel past the first
     double                      _ppmApplied      = 0.0;
     double                      _tunedRfHz     = 0.0;           // the RF frequency the last tune reached, which an LO offset moves
-    double                      _loOffsetHz    = 0.0;           // guarded by _ctrlMutex
+    std::vector<double>         _loOffsetHz;                    // the offset in force on each listed channel, guarded by _ctrlMutex
+    /*| frame: the RF LO's distance from the center that each listed channel holds after the
+            last tune that moved the tuner: the tune result's RF frequency minus get_rx_freq,
+            in the device's hertz. Empty before the first such tune of a start. Guarded by
+            _ctrlMutex.
+        measured: UHD lands the frontend on its synthesizer's grid and the digital converter
+            makes up the rest. On a B205mini the distance therefore differs from the offset
+            asked, by 0.16 Hz with no offset and by up to 0.35 Hz under 500 kHz.
+    */
+    std::vector<double>         _loOffsetHeldHz;
     double                      _rateActualHz  = 0.0;           // what the device answered for the rate last written
-    double                      _refLockWaitMs = 0.0;           // how long start() waited for the reference, 0 on an internal clock
     SensorNames                 _sensorNames;   // enumerated and timed once at start()
     std::vector<std::string>    _clockSources;  // reference and timing option lists, read once at start()
     std::vector<std::string>    _timeSources;
     std::size_t                 _maxRecvSamples = 0UZ; // the frame UHD chose, from the streamer
-    mutable std::mutex          _drainMutex; // guards _lastDrain, written by the consumer thread or the teardown
     double                      _recvFramesAsked = 0.0; // num_recv_frames in the open address, zero for UHD's own; guarded by _ctrlMutex
+    bool                        _recvFramesByRule = false; // the B2xx rule put num_recv_frames in the open address; guarded by _ctrlMutex
     double                      _recvBuffAsked   = 0.0; // recv_buff_size in the open address, zero for UHD's own; guarded by _ctrlMutex
-    std::atomic<bool>           _deviceTime{false};    // DEVICE_TIME in force: timing tags come from the device clock
+    std::atomic<bool>           _deviceTime{false};    // device_time in force: timing tags come from the device clock
     /*| frame: what the block knows about the device clock. A set takes effect on the next
             pulse-per-second edge where the time source carries one, up to a second later, and
             at once where none does, so between the write and the effect the device clock
@@ -405,15 +490,26 @@ environment.)">;
     */
     std::atomic<std::int64_t>   _deviceToHostNs{0};
     bool                        _agcSupported = false; // whether the frontend carries an AGC at all
+    /*| frame: whether the frontend of the unit this start read lists rssi and lo_locked, as
+            the record's listsChannelSensor() answers. publishNotStated() clears both, at the
+            entry of a start and at a stop, and start() sets them from the read, before the
+            sensor thread runs.
+    */
+    std::atomic<bool>           _rssiStated{false};
+    std::atomic<bool>           _loLockStated{false};
     bool                        _agcUnavailableLogged = false; // the missing-AGC line, logged once per open
-    bool                        _agcOn        = false; // guarded by _ctrlMutex; gates manual gain writes
-    // The gain_mode the block holds, as its start and its settings drain took it.
+    std::vector<bool>           _agcOn;                // per listed channel, guarded by _ctrlMutex; gates that channel's manual gain writes
+    // The gain_mode the block holds, as its start and its settings hook took it.
     std::atomic<bool>           _surfaceAgc{false};
     /*| frame: what each applier last put on the device, emptied by start() because a fresh
             multi_usrp holds none of the previous device state. Guarded by _ctrlMutex.
     */
-    std::optional<double>       _freqWrittenHz, _loOffsetWrittenHz, _rateWrittenHz, _gainWrittenDb, _bwWrittenHz;
-    std::optional<bool>         _agcWritten;
+    std::optional<double>       _freqWrittenHz, _rateWrittenHz;
+    std::optional<std::vector<double>> _loOffsetWrittenHz;         // per listed channel
+    std::vector<std::optional<double>> _bwWrittenHz;               // per listed channel
+    std::vector<double>         _freqWrittenOthersHz; // the tune of each listed channel past the first
+    GainsWritten                _gainsWritten;        // the overall gains in force
+    std::optional<std::vector<bool>> _agcWritten; // per listed channel
     std::optional<std::vector<std::string>> _antennaWritten; // per streaming channel
     // The wire format the streamer in force was built with. Guarded by _ctrlMutex.
     std::string                 _wireFormat = "sc16";
@@ -421,19 +517,53 @@ environment.)">;
             choice to UHD. Guarded by _ctrlMutex.
     */
     std::optional<double>       _clockInForceHz;
-    std::vector<std::pair<std::string, double>> _heldGains; // element gains asked for, guarded by _ctrlMutex
     std::uint64_t               _lastTagTimeNs = 0;
     std::vector<std::complex<float>> _recvBuf; // the drain's buffer, on the consumer thread
     std::vector<std::complex<float>> _recvBuf2; // the second channel's, where out2 takes nothing
     std::vector<std::size_t>         _channels{0UZ}; // the device channels streaming, written by start() before any thread runs
     bool                             _secondPublished = false; // out2 has a reader and a channel, on the consumer thread
-    /*| frame: the settings the run holds fixed, copied at the end of the start and empty
-            before the first, and whether another handle in this process held the device at the
-            open. Written by start() before the device is marked up.
-    */
-    std::optional<HeldForRun<std::vector<gr::Size_t>>> _heldForRun;
+    // Whether another handle in this process held the device at the open. Written by start()
+    // before the device is marked up.
     bool                        _joined = false;
+    /*| role: the rate the device runs and the frequency the tuner holds, for the tags, the
+            stamps and the delivery check of the stream.
+        frame: written under _ctrlMutex where the appliers move them and read by the consumer
+            thread without it. The frequency reads NaN while the tuner holds no tune of this start.
+    */
+    std::atomic<double>         _rateInForceHz{kDefaultRateHz};
+    std::atomic<double>         _frequencyInForceHz{std::numeric_limits<double>::quiet_NaN()};
+    std::atomic<double>         _secondFrequencyInForceHz{std::numeric_limits<double>::quiet_NaN()}; // the second listed channel's
+    /*| frame: the gr:frequency a tag on out2 carries in place of the first channel's, set on
+            the consumer thread before each tag that carries a frequency.
+    */
+    double                      _secondTagHz = std::numeric_limits<double>::quiet_NaN();
+    /*| role: what the last open of this block read out of its unit, for the check and the
+            description alike: the truth record, the tuner coverage at the rate in force and that
+            rate.
+        frame: the block's own, guarded by _probedMutex. A read sets it; a stop keeps it, so the
+            stopped block is checked against the unit its text names. Under another
+            device_parameter the check tests no unit at once, and the next start forgets it and
+            serves the text of none, as forgetOtherUnit() states.
+        verified-by: controls.uhd-a-stop-keeps-the-unit-read-until-the-device-changes
+    */
+    struct ProbedDomain {
+        bool                                   probed = false;
+        DeviceTruth                            truth;
+        std::vector<std::pair<double, double>> coverage;
+        double                                 rateHz = 0.0;
+        std::size_t                            channels = 0UZ; // the receive channels the unit offers
+        std::string                            deviceParameter{}; // the device_parameter the open read it under
+    };
+    ProbedDomain                _probed;
+    /*| role: the settings as the hook last left them, for the check, which tests a value against
+            the unit read only where the batch changes it from these.
+        frame: written by the hook alone, at each of its returns, under _probedMutex.
+    */
+    Settings                    _heldSettings{};
+    mutable std::mutex          _probedMutex; // guards _probed and _heldSettings, so the check never waits on a device call
+    std::string                 _servedRadio = closedRadio(); // the description radio holds, publishRadio()'s alone
     OutputState                   _outputState;
+    CurrentValues                 _current;
     ControlProperties     _controlProperties{this};
     Snapshot<SurfaceValues>       _surfaceValues;
     TeardownGuard<Source>         _teardown{this}; // the last member, so its teardown runs first
@@ -446,46 +576,16 @@ environment.)">;
                                 v.loOffsetHz);
     }
 
-    /*| contract: called with _ctrlMutex held, or by start() before the device is up. */
-    void publishSurfaceLocked() {
-        _surfaceValues.publish({.truth = _openTruth, .rateHz = _rateActualHz, .filterHz = _bwCurHz, .clockHz = _clockInForceHz.value_or(0.0), .wireFormat = _wireFormat, .channelCount = _channels.size(), .loOffsetHz = _loOffsetHz});
+    // The rate and the frequency the tags carry, as the common publish helpers read them.
+    double                rateInForce() const { return _rateInForceHz.load(std::memory_order_acquire); }
+    std::optional<double> frequencyInForce() const {
+        const double hz = _frequencyInForceHz.load(std::memory_order_acquire);
+        return std::isnan(hz) ? std::nullopt : std::optional<double>(hz);
     }
 
-    /*| contract: the value one non-gain control holds, in the unit its descriptor states: the
-            filter the device settled on, the LO offset tuned with, the device-clock tagging,
-            and for the four open-time selections the one the running device was opened with,
-            which a staged write moves only at the next start. Nothing for the two corrections,
-            whose state the block does not read back, and nothing for the antenna, whose write
-            reaches the device at the next settings drain.
-        frame: a selection is an index into its own list, as the descriptor states it. */
-    std::optional<double> controlValue(const std::string& id) {
-        std::lock_guard lock(_ctrlMutex);
-        const auto indexIn = [](const std::vector<std::string>& names, const std::string& name) -> std::optional<double> {
-            const auto at = std::ranges::find(names, name);
-            return at == names.end() ? std::nullopt : std::optional<double>(static_cast<double>(at - names.begin()));
-        };
-        if (id == "BANDWIDTH") {
-            return _bwCurHz / 1e6;
-        }
-        if (id == "LO_OFFSET") {
-            return _loOffsetHz / 1e6;
-        }
-        if (id == "DEVICE_TIME") {
-            return _deviceTime.load(std::memory_order_acquire) ? 1.0 : 0.0;
-        }
-        if (id == "WIRE_FORMAT") {
-            return indexIn(wireFormats(), _wireFormat);
-        }
-        if (id == "MASTER_CLOCK") {
-            return _clockInForceHz.value_or(_openTruth.mclkHz) / 1e6;
-        }
-        if (id == "CLOCK_SOURCE") {
-            return indexIn(_clockSources, _openTruth.clockSource);
-        }
-        if (id == "TIME_SOURCE") {
-            return indexIn(_timeSources, _openTruth.timeSource);
-        }
-        return std::nullopt;
+    /*| contract: called with _ctrlMutex held, or by start() before the device is up. */
+    void publishSurfaceLocked() {
+        _surfaceValues.publish({.truth = _openTruth, .rateHz = _rateActualHz, .filterHz = _bwCurHz, .clockHz = _clockInForceHz.value_or(0.0), .wireFormat = _wireFormat, .channelCount = _channels.size(), .loOffsetHz = _loOffsetHz.empty() ? 0.0 : _loOffsetHz.front()});
     }
 
     // ---- discovery + device truth (no claim / brief exclusive claim) -----------------
@@ -570,8 +670,8 @@ environment.)">;
 
     /*| contract: which of the three optional corrections this unit's receive frontend carries,
             added to a record the shared reader already filled.
-        frame: the three facilities hang off the receive frontend's own property-tree roots, so
-            they belong to the receive record alone.
+        frame: the three facilities hang off the receive frontend's own property-tree roots,
+            so they belong to the receive record alone.
     */
     static void readReceiveExtrasInto(::uhd::usrp::multi_usrp& usrp, DeviceTruth& truth, std::size_t channel = 0UZ) {
         truth.hasAgc           = !rxFacilityPath(usrp, "gain/agc/enable", channel).empty();
@@ -584,6 +684,159 @@ environment.)">;
     static bool probeTruth(const std::string& kwargs, DeviceTruth& truth) { return probeTruth(kwargs, 0.0, truth); }
 
     bool deviceUp() const { return _deviceUp.load(std::memory_order_acquire); }
+
+    // The probed domain as the check reads it, copied under its mutex.
+    ProbedDomain probedDomain() const {
+        std::lock_guard lock(_probedMutex);
+        return _probed;
+    }
+
+    /*| contract: the static description of the receive side of the unit a domain describes.
+            Every domain comes from the table the check and the hook read: the coverage at the
+            rate in force, the overall and element gain ranges, the connectors, the filter range,
+            the rate and clock ranges, the reference and timing lists of the read unit, the wire
+            formats, the correction's bound and each default Settings declares. For a domain no
+            open read, each domain is the widest of the family, or no bound where no figure covers every model. The text depends on the domain
+            alone, never on the settings.
+        frame: one group per channel the unit offers, the widest count before an open. The
+            frequency, the overall gain and the input hold one entry per running channel, and
+            so do the filter and the two corrections, which stand under common instead where
+            the unit read holds one of each for the direction.
+        verified-by: controls.uhd-describes-the-model-it-drives,
+            controls.uhd-a-value-inside-its-widest-domain-is-taken-or-refused
+    */
+    static description::Document descriptionFor(const ProbedDomain& probed) {
+        using description::Domain;
+        const Settings              defaults{};
+        const DescribedUnit         u{.probed = probed.probed, .truth = &probed.truth, .coverage = probed.coverage, .rateHz = probed.rateHz, .channels = probed.channels};
+        const std::string           snap = u.probed ? std::string("nearest") : std::string{};
+        const description::Disabled agcOwns{.tests = {{.key = "gain_mode", .values = {true}, .op = {}}}, .description = "The automatic gain controls the gain. The value is held until `gain_mode` is off."};
+        const auto facility = [&u](bool has, std::string_view name) { return u.probed && !has ? Domain::absent(std::format("The frontend has no {} correction.", name)) : Domain::flag(); };
+        const bool oneFrontend = u.probed && holdsOneFrontendPerDirection(probed.truth);
+        // The LO, the filter and the two corrections, under common where the unit holds one for the direction.
+        std::vector<description::Setting> frontend{
+            {.key = "frequency", .details = u.probed ? "The coverage is the unit's at the rate in force. An LO offset narrows it where the frontend cannot reach the center plus the offset."
+                                                     : "On a B200-series unit both channels share one LO, and the list takes one entry once the unit is read.",
+             .unit = "Hz", .takes = frequencyDomain(u), .defaultValue = radio::defaultOf(defaults.frequency.value)},
+            {.key = "lo_offset", .description = "Moves the RF frontend and its LO spur off the center.", .details = "A value of 0 lets UHD place the frontend. Each tune bounds it to half the rate either side. The setting keeps the value asked.",
+             .unit = "Hz", .takes = loOffsetDomain(u), .snap = snap, .affects = {"frequency", "bandwidth"}, .defaultValue = radio::defaultOf(defaults.lo_offset.value)},
+            {.key = "bandwidth", .description = "Narrows or widens the analog filter ahead of the converter.", .details = "A value of 0 lets the filter follow the rate and twice the LO offset.", .unit = "Hz",
+             .takes = bandwidthDomain(u), .defaultValue = radio::defaultOf(defaults.bandwidth.value)},
+            {.key = "dc_offset_correction", .description = "Lets the frontend remove the DC offset at the center.", .takes = facility(probed.truth.hasDcOffsetCorr, "DC offset"), .defaultValue = radio::defaultOf(defaults.dc_offset_correction.value)},
+            {.key = "iq_balance_correction", .description = "Lets the frontend balance I against Q.", .takes = facility(probed.truth.hasIqBalanceCorr, "IQ balance"), .defaultValue = radio::defaultOf(defaults.iq_balance_correction.value)},
+        };
+        if (oneFrontend) {
+            for (description::Setting& f : frontend) {
+                f.details = (f.details.empty() ? std::string{} : f.details + " ") + "The unit holds one for both channels, and the list takes one entry.";
+                f.shared  = true;
+            }
+        }
+
+        description::Document doc;
+        doc.direction = std::string(description::kIn);
+        doc.title     = titleOf(u, "receiver");
+        doc.comments  = {"gains is the overall gain of each channel. UHD spreads it over the elements, and gain_elements then states each element.",
+             "A stream of two channels carries the second listed channel on out2."};
+        doc.whole = {
+            {.key = "device_parameter", .details = "The value is a UHD device address, such as serial=<serial> or type=b200. An empty value opens the first unit found.", .takes = Domain::text(),
+             .change = radio::changeOf(defaults.device_parameter), .defaultValue = radio::defaultOf(defaults.device_parameter.value)},
+            {.key = "sample_rate", .details = "A rate that no master clock of the unit reaches fails the start.", .unit = "S/s", .takes = rateDomain(u), .shared = true,
+             .change = radio::changeOf(defaults.sample_rate), .snap = "nearest", .affects = {"frequency", "lo_offset", "bandwidth"}, .defaultValue = radio::defaultOf(defaults.sample_rate.value)},
+            {.key = "frequency_correction", .details = "The correction scales the tune and leaves the sample rate as it is. A positive value states a reference that runs fast.", .unit = "ppm",
+             .takes = Domain::rangeOf(-kMaxCorrectionPpm, kMaxCorrectionPpm), .defaultValue = radio::defaultOf(defaults.frequency_correction.value)},
+            {.key = "device_time", .description = "Takes the time tags from the device clock.", .details = "Turning it on sets the device clock to the host's time, at the start or at once.",
+             .takes = Domain::flag(), .defaultValue = radio::defaultOf(defaults.device_time.value)},
+        };
+        for (description::Setting& t : description::timeTagSettings(defaults.emit_time_tags, defaults.time_tag_interval, defaults.time_tag_name.value)) {
+            t.details = t.key == "emit_time_tags" ? "Each tag carries `time_tag_name` as gr:trigger_name and the time of its first sample in nanoseconds, from the host clock or with `device_time` from the device." : t.details;
+            doc.whole.push_back(std::move(t));
+        }
+        doc.whole.insert(doc.whole.end(), {
+            {.key = "subdev", .description = "Chooses which frontends of the unit stream, in channel order.", .details = "The form is slot:frontend, such as A:A. An empty value keeps the unit's own.", .takes = Domain::text(),
+             .change = radio::changeOf(defaults.subdev), .affects = {"channels"}, .defaultValue = radio::defaultOf(defaults.subdev.value)},
+            {.key = "channels", .description = "Picks the device channels the block streams on out and out2.", .details = "The list holds one or two channels, none twice.",
+             .takes = channelsDomain(u), .change = radio::changeOf(defaults.channels), .defaultValue = radio::defaultOf(defaults.channels.value)},
+            {.key = "wire_format", .description = "Chooses the sample format on the link, sc16 or sc8.", .details = "The value sc8 carries twice the rate of sc16 at half the resolution.", .takes = Domain::namesOf(wireFormats()),
+             .change = radio::changeOf(defaults.wire_format), .defaultValue = radio::defaultOf(defaults.wire_format.value)},
+            {.key = "clock_source", .description = "Decides which 10 MHz reference the unit follows.", .details = "An empty value keeps the unit's own selection.",
+             .takes = sourcesDomain(u, probed.truth.clockSources), .shared = true, .change = radio::changeOf(defaults.clock_source), .defaultValue = radio::defaultOf(defaults.clock_source.value)},
+            {.key = "time_source", .description = "Decides where the PPS edge the device time latches on comes from.", .details = "An empty value keeps the unit's own selection.",
+             .takes = sourcesDomain(u, probed.truth.timeSources), .shared = true, .change = radio::changeOf(defaults.time_source), .defaultValue = radio::defaultOf(defaults.time_source.value)},
+            {.key = "master_clock_rate", .description = "Fixes the converter clock the sample rates divide.", .details = "A value of 0 lets UHD choose the clock for the sample rate.", .unit = "Hz",
+             .takes = clockDomain(u), .shared = true, .change = radio::changeOf(defaults.master_clock_rate), .affects = {"sample_rate"}, .defaultValue = radio::defaultOf(defaults.master_clock_rate.value)},
+            {.key = "recv_frame_size", .description = "Fixes the bytes of one receive frame on the link.", .details = "A value of 0 gives a B2xx frames of 1 ms, and leaves other units to UHD.", .unit = "B",
+             .takes = Domain::rangeOf(std::nullopt, std::nullopt), .change = radio::changeOf(defaults.recv_frame_size), .defaultValue = radio::defaultOf(defaults.recv_frame_size.value)},
+            {.key = "num_recv_frames", .description = "Fixes how many receive frames the transport holds.", .details = "A value of 0 gives a B2xx 20 ms of frames, and leaves other units to UHD.",
+             .takes = Domain::rangeOf(std::nullopt, std::nullopt), .change = radio::changeOf(defaults.num_recv_frames), .defaultValue = radio::defaultOf(defaults.num_recv_frames.value)},
+            {.key = "recv_buff_size", .description = "Fixes the bytes of the receive socket buffer.", .details = "A value of 0 lets UHD choose.", .unit = "B", .takes = Domain::rangeOf(std::nullopt, std::nullopt),
+             .change = radio::changeOf(defaults.recv_buff_size), .defaultValue = radio::defaultOf(defaults.recv_buff_size.value)},
+            {.key = "thread_priority", .description = "Raises the receive thread to a real-time priority.", .details = "The scale runs from 0 to 1. A value of 0 keeps the priority the system gives.",
+             .takes = Domain::rangeOf(std::nullopt, std::nullopt), .change = radio::changeOf(defaults.thread_priority), .defaultValue = radio::defaultOf(defaults.thread_priority.value)},
+            {.key = "cpu", .description = "Pins the receive thread to one processor.", .details = "A value of -1 keeps the system's choice.", .takes = Domain::rangeOf(std::nullopt, std::nullopt),
+             .change = radio::changeOf(defaults.cpu), .defaultValue = radio::defaultOf(defaults.cpu.value)},
+        });
+        for (std::size_t i = 0; i < describedChannels(u); ++i) {
+            doc.channel.push_back({.name = std::to_string(i),
+                .settings = {
+                    {.key = "gains", .details = "UHD spreads the value over the elements of the chain.", .unit = "dB", .takes = gainDomain(u), .snap = snap, .affects = {"gain_elements"},
+                     .disabled = {agcOwns}, .defaultValue = radio::defaultOf(defaults.gains.value)},
+                    {.key = "input", .description = "Chooses the connector the channel receives on.", .details = "An empty list keeps the unit's own connector.", .takes = pathDomain(u, "input"),
+                     .defaultValue = radio::defaultOf(defaults.input.value)},
+                    {.key = "gain_elements", .details = "A write moves `gains`, which then states the overall gain.", .unit = "dB", .takes = elementsDomain(u), .snap = snap, .affects = {"gains"},
+                     .disabled = {agcOwns}, .defaultValue = radio::defaultOf(defaults.gain_elements.value)},
+                    {.key = "gain_mode", .details = "Turning it off writes the gains `gains` holds.", .takes = u.probed && !probed.truth.hasAgc ? Domain::absent("The unit has no automatic gain.") : Domain::flag(),
+                     .defaultValue = radio::defaultOf(defaults.gain_mode.value)},
+                },
+                .sensors = channelSensors(true, u)});
+            if (!oneFrontend) {
+                doc.channel.back().settings.insert(doc.channel.back().settings.end(), frontend.begin(), frontend.end());
+            }
+            doc.channel.back().sensors.insert(doc.channel.back().sensors.end(), {description::currentFrequencySensor(), currentLoOffsetSensor()}); // one entry per listed channel
+        }
+        if (oneFrontend) {
+            doc.whole.insert(doc.whole.end(), frontend.begin(), frontend.end());
+        }
+        using ST    = description::SensorType;
+        doc.sensors = description::streamSensors<Status>("The count comes from the stamps of the stream.", "The name of the motherboard, as UHD states it.");
+        doc.sensors.insert(doc.sensors.end(), {
+            {.key = "overflows", .description = "Counts the overflows the unit reported since the start.", .details = "One overflow can shed any number of samples. `dropped_samples` states how many.", .unit = "events", .type = ST::integer},
+            {.key = "sequence_errors", .description = "Counts the packets the link lost since the start.", .unit = "packets", .type = ST::integer},
+            {.key = "edge_waits", .description = "Counts the times the receive loop waited for room on the output since the start.", .unit = "waits", .type = ST::integer},
+            {.key = "edge_wait_time", .description = "Reports how long the receive loop waited for room on the output since the start.", .unit = "s", .type = ST::number, .resolution = 1.0e-4},
+            {.key = "edge_wait_longest", .description = "Reports the longest wait of the receive loop for room on the output since the start.", .unit = "s", .type = ST::number, .resolution = 1.0e-4},
+            {.key = "overflows_after_wait", .description = "Counts the overflows that followed a wait for room since the start.", .unit = "events", .type = ST::integer},
+        });
+        std::ranges::move(transportSensors(true), std::back_inserter(doc.sensors));
+        doc.sensors.push_back({.key = "current_bandwidth", .description = "Reports the width the analog filter settled on.", .details = std::string(description::kNotStatedNumber), .unit = "Hz", .type = ST::number, .resolution = 1000.0});
+        std::ranges::move(unitFactSensors(), std::back_inserter(doc.sensors));
+        std::ranges::move(unitSensors(u), std::back_inserter(doc.sensors));
+        return doc;
+    }
+
+    // The description a block serves before any open; defined after the class, which it needs whole.
+    static std::string closedRadio();
+
+    /*| contract: publish the description where its text differs from the one the block
+            serves, on the thread that runs start(): at its entry where forgetOtherUnit() forgets
+            the unit, and right after the open read the unit, before any thread runs. The text
+            states the unit _probed holds, the last one an open read, or the family before any
+            read; a stop keeps it, and so does a start that fails before its read on the same
+            device_parameter. Nothing else writes radio.
+        verified-by: controls.uhd-describes-the-model-it-drives
+    */
+    void publishRadio() {
+        std::string text = description::render(radioDescription());
+        if (text != _servedRadio) {
+            _servedRadio = text;
+            this->publish(description::kStatusKey, std::move(text));
+        }
+    }
+
+    // The description the block serves: of the last unit an open read, or the widest.
+    description::Document radioDescription() const {
+        std::lock_guard lock(_probedMutex);
+        return descriptionFor(_probed);
+    }
 
     // True from a stream that stopped delivering while the device was up to the next start.
     bool streamDead() const { return _streamDead.load(std::memory_order_acquire); }
@@ -605,6 +858,33 @@ environment.)">;
     // droppedSamples().
     std::uint64_t overflowEvents() const { return _overflows.load(std::memory_order_relaxed); }
 
+    /*| contract: the receive loop's waits for room on the output edge since the stream started:
+            how many times it waited, the seconds it waited in all, the longest wait in seconds,
+            and the overflow reports that came inside a window after a wait: before the receives
+            since it had taken more than twice what the transport's frames hold of one channel
+            and one receive more. The window is a span, not a cause. On a unit with a socket
+            buffer the window counts the frames and not the buffer, so the count there is a
+            lower bound. On a unit another block opened first the window is one receive, so the
+            count there is a lower bound too. The loop waits where the edge has less than one
+            frame free or a reservation fails.
+        frame: UHD returns an overflow report behind the frames buffered before it, on the
+            receive after the one that reached it. A receive asks for at most 20 ms of the
+            rate, so the report after a wait comes one or more receives late.
+        why: a receive thread that waits for the graph cannot drain the transport. A report with
+            no wait inside the window came with the edge free to take samples.
+        verified-by: uhd.overflow-under-a-stalled-consumer
+    */
+    struct EdgeWaits {
+        std::uint64_t waits = 0;
+        double        seconds = 0.0;
+        double        longestSeconds = 0.0;
+        std::uint64_t overflowsAfterWait = 0;
+    };
+    EdgeWaits edgeWaits() const {
+        return {_edgeWaits.load(std::memory_order_relaxed), static_cast<double>(_edgeWaitNs.load(std::memory_order_relaxed)) * 1e-9,
+                static_cast<double>(_edgeWaitMaxNs.load(std::memory_order_relaxed)) * 1e-9, _overflowsAfterWait.load(std::memory_order_relaxed)};
+    }
+
     /*| contract: gaps whose packet never arrived, since the stream started, counted apart
             from the gaps a full buffer caused.
         frame: a buffer runs over when the host stops draining. A packet goes missing on the
@@ -618,7 +898,6 @@ environment.)">;
     /*| contract: what the device said about itself when this block opened it, with the tuner
             coverage the rate and the filter in force give, which is the coverage a tune is
             tested against. An empty record while the block is down.
-        verified-by: uhd.accessors-after-a-stop
         verified-by: controls.uhd-the-stated-coverage-is-the-coverage-in-force
     */
     DeviceTruth deviceTruth() const {
@@ -632,7 +911,6 @@ environment.)">;
 
     /*| contract: the samples one receive frame holds, as UHD sized it from the transport
             settings and the link. Zero before the streamer exists and after it has gone.
-        verified-by: uhd.accessors-after-a-stop
     */
     std::size_t recvFrameSamples() const {
         std::lock_guard lock(_ctrlMutex);
@@ -644,7 +922,6 @@ environment.)">;
             survives a stop, for a caller drawing the control surface of a stopped radio.
         why: UHD coerces a bandwidth to the nearest width the frontend has, which can sit
             below the request.
-        verified-by: uhd.accessors-after-a-stop
     */
     double analogBandwidthHz() const {
         std::lock_guard lock(_ctrlMutex);
@@ -664,16 +941,11 @@ environment.)">;
     /*| contract: the RF frequency the last accepted tune reached, in Hz, and zero while the
             block is down. An LO offset moves it away from the center frequency by the
             offset; without one the two agree.
-        verified-by: uhd.accessors-after-a-stop
     */
     double tunedRfHz() const {
         std::lock_guard lock(_ctrlMutex);
         return _tunedRfHz;
     }
-
-    // How long start() waited for the reference to lock, in milliseconds. Zero where the
-    // clock source in force was internal, which is waited for not at all.
-    double refLockWaitMs() const { return _refLockWaitMs; }
 
     /*| contract: the samples missing between the stamp a block was expected at and the stamp
             it arrived at: the difference of the two stamps at rateHz, as the nearest whole
@@ -904,7 +1176,6 @@ environment.)">;
         why: a counter that only a timeout raises, and that every other arm clears, never
             reaches the deadline for a device stuck on a bad packet, a failed alignment or a
             broken chain: work() then reports OK for ever while nothing leaves the block.
-        verified-by: controls.uhd-a-silent-receive-counts-whatever-it-says
     */
     static int livenessAfterReceive(int consecutive, std::size_t nSamples) { return nSamples > 0UZ ? 0 : consecutive + 1; }
 
@@ -913,7 +1184,6 @@ environment.)">;
         why: an arm that prints one line per iteration lets a device stuck on a bad packet
             fill a terminal at a thousand lines a second. One line per distinct code says as
             much and stops.
-        verified-by: controls.uhd-a-silent-receive-counts-whatever-it-says
     */
     static bool firstSightOf(std::vector<int>& seen, int code) {
         if (std::ranges::find(seen, code) != seen.end()) {
@@ -941,10 +1211,11 @@ environment.)">;
     static std::vector<ControlDesc> describeControls(const DeviceTruth& t, const TruthContext& ctx, double heldBandwidthHz = 0.0, std::optional<double> clockInForceHz = std::nullopt,
                                                      std::string_view wireFormat = {}, std::size_t channelCount = 1UZ, double loOffsetHz = 0.0) {
         const std::string        format = validWireFormat(std::string(wireFormat.empty() ? std::string_view(ctx.wireFormat) : wireFormat));
-        std::vector<ControlDesc> out    = gainElementControls(t);
+        std::vector<ControlDesc> out    = gainElementControls(t, "gain_elements");
         /*| frame: the receive connector, as an index into the unit's own list, defaulting to
                 the connector in force. A unit that names one connector or none states no
-                control, as the sink does.
+                control, as the sink does. A host writes the name of the option, which choices
+                carries, into input.
             verified-by: controls.uhd-states-the-antennas-the-unit-names
         */
         if (t.antennas.size() > 1UZ) {
@@ -959,6 +1230,8 @@ environment.)">;
             const auto it = std::ranges::find(t.antennas, t.antenna);
             c.defValue    = it == t.antennas.end() ? 0.0 : static_cast<double>(std::distance(t.antennas.begin(), it));
             c.isGain      = false;
+            c.setting     = "input";
+            c.choices     = t.antennas;
             out.push_back(std::move(c));
         }
         if (auto bandwidth = bandwidthControl(t, ctx, heldBandwidthHz); bandwidth.has_value()) {
@@ -977,7 +1250,7 @@ environment.)">;
                 with a WBX carries the DC offset enable and no IQ balance enable.
             verified-by: uhd.correction-defaults
         */
-        for (const auto& [id, label, present] : {std::tuple{"DC_CORR", "Auto DC offset corr", t.hasDcOffsetCorr}, std::tuple{"IQ_CORR", "Auto IQ balance corr", t.hasIqBalanceCorr}}) {
+        for (const auto& [id, label, present, setting] : {std::tuple{"DC_CORR", "Auto DC offset corr", t.hasDcOffsetCorr, "dc_offset_correction"}, std::tuple{"IQ_CORR", "Auto IQ balance corr", t.hasIqBalanceCorr, "iq_balance_correction"}}) {
             if (!present) {
                 continue;
             }
@@ -990,6 +1263,7 @@ environment.)">;
             c.step     = 1.0;
             c.defValue = 1.0;
             c.isGain   = false;
+            c.setting  = setting;
             out.push_back(std::move(c));
         }
         /*| frame: the frontend's automatic gain loop, stated where its property tree carries
@@ -1001,9 +1275,10 @@ environment.)">;
         /*| frame: the reference and the timing selection, each an index into the device's own
                 option list, defaulting to what the device is running on. The ids are
                 UHD's own. Both reach the device at the next start. Both descriptors state the
-                start, and both labels say so.
+                start, and both labels say so. Each names its setting, and the option names are
+                the words it takes.
         */
-        const auto addEnum = [&out](const char* id, const char* label, const std::vector<std::string>& options, const std::string& current) {
+        const auto addEnum = [&out](const char* id, const char* label, const char* setting, const std::vector<std::string>& options, const std::string& current) {
             if (options.empty()) {
                 return;
             }
@@ -1019,12 +1294,14 @@ environment.)">;
             c.defValue    = it == options.end() ? 0.0 : static_cast<double>(std::distance(options.begin(), it));
             c.isGain      = false;
             c.appliesAt   = AppliesAt::Start;
+            c.setting     = setting;
+            c.choices     = options;
             out.push_back(std::move(c));
         };
-        addEnum("CLOCK_SOURCE", "Clock source (next start)", t.clockSources, t.clockSource);
-        addEnum("TIME_SOURCE", "Time source (next start)", t.timeSources, t.timeSource);
-        /*| frame: the LO offset the tuner carries, in MHz, bounded by half the rate in force
-                at each end. The default is the offset in force, as ANTENNA's is the connector
+        addEnum("CLOCK_SOURCE", "Clock source (next start)", "clock_source", t.clockSources, t.clockSource);
+        addEnum("TIME_SOURCE", "Time source (next start)", "time_source", t.timeSources, t.timeSource);
+        /*| frame: the LO offset the tuner carries, in hertz as lo_offset takes it, bounded by
+                half the rate in force at each end. The default is the offset in force, as ANTENNA's is the connector
                 in force.
             measured: a B205mini at 915 MHz with a 1 MHz offset answers 915 MHz from
                 get_rx_freq while its RF frontend sits at 916 MHz, and the DC bin falls from
@@ -1035,14 +1312,16 @@ environment.)">;
             ControlDesc c;
             c.id          = "LO_OFFSET";
             c.label       = "LO offset";
-            c.unit        = "MHz";
+            c.unit        = "Hz";
             c.kind        = 0;
-            c.max         = ctx.sampleRate / 2.0 / 1e6;
+            c.max         = ctx.sampleRate / 2.0;
             c.min         = -c.max;
-            c.step        = 0.1;
-            c.defValue    = std::clamp(loOffsetHz / 1e6, c.min, c.max);
+            c.step        = 1e5;
+            c.defValue    = std::clamp(loOffsetHz, c.min, c.max);
             c.isGain      = false;
             c.rateDerived = true;
+            c.setting     = "lo_offset";
+            c.reading     = kCurrentLoOffsetSensor;
             out.push_back(std::move(c));
         }
         /*| frame: timing tags taken from the device clock rather than the host's. Off by
@@ -1058,6 +1337,7 @@ environment.)">;
         deviceTime.step     = 1.0;
         deviceTime.defValue = 0.0;
         deviceTime.isGain   = false;
+        deviceTime.setting  = "device_time";
         out.push_back(std::move(deviceTime));
         /*| frame: the packing the samples take on the link between the radio and the host.
                 sc8 sends eight bits per part instead of sixteen, which halves the bytes and
@@ -1079,8 +1359,11 @@ environment.)">;
         wire.defValue  = static_cast<double>(std::ranges::find(wireFormats(), format) - wireFormats().begin());
         wire.isGain    = false;
         wire.appliesAt = AppliesAt::Start;
+        wire.setting   = "wire_format";
+        wire.choices   = wire.options;
         out.push_back(std::move(wire));
-        /*| frame: the converter clock, in MHz, on a radio that lets one be picked. A first
+        /*| frame: the converter clock, in hertz as master_clock_rate takes it, on a radio that
+                lets one be picked. A first
                 entry of zero is the choice UHD makes for itself. Every rate is that clock over
                 a decimation. The clock therefore decides the whole ladder.
             contract: a radio whose clock range is one continuous span takes any clock in it.
@@ -1108,16 +1391,18 @@ environment.)">;
                 ControlDesc clock;
                 clock.id         = "MASTER_CLOCK";
                 clock.label      = offersOneClockRate(t) ? std::format("Master clock ({:g} MHz in force; a pick applies at the next start)", t.mclkMinHz / 1e6) : std::string("Master clock");
-                clock.unit       = "MHz";
+                clock.unit       = "Hz";
                 clock.kind       = 4;
                 clock.listValues = ladder;
+                std::ranges::transform(clock.listValues, clock.listValues.begin(), [](double mhz) { return mhz * 1e6; });
                 clock.anyInRange = t.mclkContinuous;
-                clock.min        = clock.anyInRange ? t.mclkMinHz / 1e6 : ladder.front();
-                clock.max        = clock.anyInRange ? t.mclkMaxHz / 1e6 : ladder.back();
-                clock.step       = 1.0;
+                clock.min        = clock.anyInRange ? t.mclkMinHz : clock.listValues.front();
+                clock.max        = clock.anyInRange ? t.mclkMaxHz : clock.listValues.back();
+                clock.step       = 1e6;
                 clock.defValue   = 0.0;
                 clock.isGain     = false;
                 clock.appliesAt  = AppliesAt::Start;
+                clock.setting    = "master_clock_rate";
                 out.push_back(std::move(clock));
             }
         }
@@ -1131,16 +1416,16 @@ environment.)">;
     // ---- device-truth control surface ------------------------------------------------
 
     /*| contract: the gain writes leaving the automatic mode makes, in order: the overall
-            gain the block carries, then every element a caller asked for while the loop had
-            the gain path that the open device names. An empty element name is the overall
+            gain the block carries, then every element gain gain_elements holds that the
+            open device names. An empty element name is the overall
             gain.
         why: the element write comes last so that the value a caller moved outlives the loop
             that overrode it. The overall gain alone would put the device back on whatever
-            rx_gains last carried, while the control the caller moved still reads the value
+            gains last carried, while the control the caller moved still reads the value
             it was moved to.
         trap: the element names are a property of the model, so a name held from another
             radio is not written to this one. UHD throws once per element for a name the
-            device does not name, which is the check setElementGain already makes.
+            device does not name, which is the check of gain_elements already makes.
         verified-by: controls.uhd-agc-hands-the-gain-back
     */
     static std::vector<std::pair<std::string, double>> agcReleaseWrites(double overallDb, std::span<const std::pair<std::string, double>> held, std::span<const DeviceTruth::GainElement> elements) {
@@ -1153,269 +1438,20 @@ environment.)">;
         return writes;
     }
 
-    /*| contract: write one gain element by the name the device gave it, bounded by the range
-            that element states; an element the open device does not list is refused. The
-            overall gain, the empty name, is bounded by the overall range, which UHD distributes
-            across the elements itself, and goes through rx_gains: true once the setting is
-            staged, the value reaching the device at the consumer thread's next settings drain,
-            and a refusal there named on standard error alone.
-        why: the overall gain and rx_gains name one thing. A write of the device alone leaves the
-            setting where it was, and the next drain carrying rx_gains, the replay after a start
-            among them, puts the setting's gain back.
-        verified-by: uhd.gain
-        verified-by: controls.uhd-the-overall-gain-writes-through-its-setting
+    /*| contract: the line refusing a receive connector the unit does not list, as
+            connectorRefusal states it.
+        verified-by: controls.uhd-a-value-inside-its-widest-domain-is-taken-or-refused
     */
-    bool setElementGain(const std::string& element, double dB) {
-        gr::property_map through;
-        {
-            CtrlGuard guard(_ctrlMutex, _deviceUp);
-            if (!guard) {
-                return false;
-            }
-            if (!gainElementNamed(_openTruth, element, "uhd::Source")) {
-                return false;
-            }
-            const double bounded = boundedGainFor(_openTruth, element, dB, "uhd::Source");
-            if (element.empty()) {
-                through = {{"rx_gains", std::vector<double>{bounded}}};
-            } else {
-                holdElementGain(element, bounded);
-                if (_agcOn) {
-                    return true; // the loop owns the gain path; the held value is written when it lets go
-                }
-                try {
-                    for (const std::size_t ch : _channels) {
-                        _usrp->set_rx_gain(bounded, element, ch);
-                    }
-                    return true;
-                } catch (const std::exception& e) {
-                    std::fprintf(stderr, "[uhd::Source] set_rx_gain(%s, %.1f): %s\n", element.c_str(), dB, e.what());
-                    return false;
-                }
-            }
-        }
-        /*| trap: staged with the control mutex free. The settings drain takes the settings
-                machinery's mutex and then this block's control mutex, so a stage made under the
-                control mutex takes the two in the opposite order. */
-        std::ignore = this->settings().setStaged(through);
-        return true;
-    }
+    static std::optional<std::string> antennaRefusal(std::span<const std::string> offered, const std::string& wanted) { return connectorRefusal(offered, wanted); }
 
-    // The gain one element holds, or the overall gain for an empty name.
-    double elementGain(const std::string& element) const {
-        /*| trap: this reads back from the device and takes the setters' guard. Teardown resets
-                _usrp under _ctrlMutex.
-        */
-        CtrlGuard guard(_ctrlMutex, _deviceUp);
-        if (!guard) {
-            return 0.0;
-        }
-        try {
-            return element.empty() ? _usrp->get_rx_gain(_channels.front()) : _usrp->get_rx_gain(element, _channels.front());
-        } catch (const std::exception&) {
-            return 0.0;
-        }
-    }
-
-    /*| contract: the setting a control writes through, with the value it writes: ANTENNA as
-            rx_antennae, the connector the index names. Empty for every other control and for
-            an index past the unit's list.
-        why: as the overall gain and rx_gains, for the reason setElementGain states.
-        verified-by: controls.uhd-the-antenna-writes-through-its-setting
-    */
-    static gr::property_map settingForControl(const DeviceTruth& t, const std::string& id, double bounded) {
-        if (id == "ANTENNA") {
-            if (const auto index = optionIndexFor(bounded, t.antennas.size()); index.has_value()) {
-                return {{"rx_antennae", std::vector<std::string>{t.antennas[*index]}}};
-            }
-        }
-        return {};
-    }
-
-    /*| contract: the line refusing a receive connector the unit does not list, naming the
-            ones it lists, and nothing for a connector it lists. A unit that states no list
-            refuses nothing, and the device takes or refuses the name itself.
-        verified-by: controls.uhd-refuses-an-antenna-the-unit-does-not-offer
-    */
-    static std::optional<std::string> antennaRefusal(std::span<const std::string> offered, const std::string& wanted) {
-        if (offered.empty() || std::ranges::find(offered, wanted) != offered.end()) {
-            return std::nullopt;
-        }
-        std::string names;
-        for (const auto& name : offered) {
-            names += names.empty() ? name : ", " + name;
-        }
-        return std::format("[uhd::Source] the antenna {} is not one this unit offers ({}); the antenna stays where it is", wanted, names);
-    }
-
-    /*| contract: stage ANTENNA through rx_antennae, the index bounded by the surface of the
-            open device: true once the setting is staged, the connector reaching the device at
-            the consumer thread's next settings drain, and a refusal there named on standard
-            error alone. False for a block that is down, for an index past the unit's list and
-            for a unit that states no ANTENNA.
-        trap: staged with the control mutex free, for the reason setElementGain states.
-    */
-    bool stageAntennaControl(double value) {
-        gr::property_map through;
-        {
-            CtrlGuard guard(_ctrlMutex, _deviceUp);
-            if (!guard) {
-                return false;
-            }
-            const TruthContext ctx{.deviceParams = {}, .sampleRate = _rateActualHz, .centerFreq = 0.0};
-            const auto         bounded = boundedControlValue(describeControls(_openTruth, ctx, _bwCurHz), "ANTENNA", value, "uhd::Source");
-            if (!bounded.has_value()) {
-                return false;
-            }
-            through = settingForControl(_openTruth, "ANTENNA", *bounded);
-        }
-        if (through.empty()) {
-            return false;
-        }
-        std::ignore = this->settings().setStaged(through);
-        return true;
-    }
-
-    /*| contract: write LO_OFFSET, in MHz, bounded by the surface of the open device. A block
-            with a center retunes under the new offset at once. The tune answers the call:
-            false where the coverage or the device refuses it, which leaves the offset in force
-            and stages nothing. A block with no center yet takes the offset for its first tune.
-            The offset taken is staged through lo_offset, in hertz.
-        why: LO_OFFSET and lo_offset name one thing, as the overall gain and rx_gains do. A
-            write of the offset alone leaves the setting where it was, and the next tune from
-            the settings, the replay after a start among them, puts the setting's offset back.
-        trap: staged with the control mutex free, for the reason setElementGain states.
-        verified-by: controls.uhd-the-lo-offset-control-writes-through-its-setting
-    */
-    bool writeLoOffsetControl(double value) {
-        double offset = 0.0;
-        {
-            CtrlGuard guard(_ctrlMutex, _deviceUp);
-            if (!guard) {
-                return false;
-            }
-            const TruthContext ctx{.deviceParams = {}, .sampleRate = _rateActualHz, .centerFreq = 0.0};
-            const auto         bounded = boundedControlValue(describeControls(_openTruth, ctx, _bwCurHz), "LO_OFFSET", value, "uhd::Source");
-            if (!bounded.has_value()) {
-                return false; // the surface states no offset without a rate in force
-            }
-            if (_requestedFreqHz > 0.0) {
-                if (tuneWithOffsetLocked(_requestedFreqHz, _ppmApplied, *bounded * 1e6, false) == TuneOutcome::Refused) {
-                    return false;
-                }
-            } else {
-                _loOffsetHz = boundedLoOffsetHz(*bounded * 1e6, _rateActualHz);
-                publishSurfaceLocked();
-            }
-            offset = _loOffsetHz;
-        }
-        std::ignore = this->settings().setStaged(gr::property_map{{"lo_offset", offset}});
-        return true;
-    }
-
-    /*| contract: apply one non-gain control by id: ANTENNA, an index into the unit's own
-            connector list, staged through rx_antennae as stageAntennaControl states; BANDWIDTH
-            in MHz, the analog frontend filter; DC_CORR and IQ_CORR, the frontend's automatic
-            corrections; CLOCK_SOURCE and TIME_SOURCE, each an index into the device's own
-            option list; LO_OFFSET in MHz, which retunes; DEVICE_TIME, which sets the device
-            clock and moves the timing tags onto it; WIRE_FORMAT, an index into the format
-            list; MASTER_CLOCK in MHz, zero meaning the choice UHD makes. False for a control
-            this device does not have.
-        contract: WIRE_FORMAT, CLOCK_SOURCE, TIME_SOURCE and MASTER_CLOCK name settings the
-            run holds fixed. A write of the value in force answers true and writes nothing, and
-            any other value is refused: false, with the setting named on standard error. The
-            setting itself is written while the block is stopped and applies at the next start.
-        verified-by: controls.uhd-a-replay-of-the-selection-in-force-says-nothing
-        verified-by: controls.uhd-a-running-source-refuses-the-settings-it-runs-on
-    */
-    bool setControl(const std::string& id, double value) {
-        if (id == "ANTENNA") {
-            return stageAntennaControl(value);
-        }
-        if (id == "LO_OFFSET") {
-            return writeLoOffsetControl(value);
-        }
-        CtrlGuard guard(_ctrlMutex, _deviceUp);
-        if (!guard) {
-            return false;
-        }
-        const TruthContext ctx{.deviceParams = {}, .sampleRate = _rateActualHz, .centerFreq = 0.0};
-        const auto         bounded = boundedControlValue(describeControls(_openTruth, ctx, _bwCurHz), id, value, "uhd::Source");
-        if (!bounded.has_value()) {
-            return false; // an id the surface of the open device does not state, or an index past its list
-        }
-        const double want = *bounded;
-        try {
-            if (id == "BANDWIDTH") {
-                if (_bwMaxHz <= _bwMinHz) {
-                    return false; // a fixed filter takes no write
-                }
-                applyBandwidthLocked(want * 1e6);
-                refreshFreqRanges(); // the coverage moves with the filter
-                _filterFollowsRate = false;
-                return true;
-            }
-            if (id == "DC_CORR") {
-                if (!_openTruth.hasDcOffsetCorr) {
-                    return false;
-                }
-                for (const std::size_t ch : _channels) {
-                    _usrp->set_rx_dc_offset(want >= 0.5, ch);
-                }
-                return true;
-            }
-            if (id == "IQ_CORR") {
-                if (!_openTruth.hasIqBalanceCorr) {
-                    return false;
-                }
-                for (const std::size_t ch : _channels) {
-                    _usrp->set_rx_iq_balance(want >= 0.5, ch);
-                }
-                return true;
-            }
-            if (id == "WIRE_FORMAT") {
-                const auto index = optionIndexFor(want, wireFormats().size());
-                if (!index.has_value()) {
-                    return false;
-                }
-                return keptForRun("wire_format", wireFormats()[*index], _wireFormat);
-            }
-            if (id == "MASTER_CLOCK") {
-                return masterClockWriteLocked(want * 1e6);
-            }
-            if (id == "CLOCK_SOURCE" || id == "TIME_SOURCE") {
-                const bool  clock = id == "CLOCK_SOURCE";
-                const auto& names = clock ? _clockSources : _timeSources;
-                const auto  at    = optionIndexFor(want, names.size());
-                if (!at.has_value()) {
-                    return false;
-                }
-                return keptForRun(clock ? "clock_source" : "time_source", names[*at], clock ? _openTruth.clockSource : _openTruth.timeSource);
-            }
-            if (id == "DEVICE_TIME") {
-                const bool on = want >= 0.5;
-                _deviceTime.store(on, std::memory_order_release);
-                if (on) {
-                    setDeviceTimeLocked();
-                }
-                return true;
-            }
-        } catch (const std::exception& e) {
-            std::fprintf(stderr, "[uhd::Source] setControl(%s, %.2f): %s\n", id.c_str(), value, e.what());
-            return false;
-        }
-        return false;
-    }
-
-    // ---- live sensors ----------------------------------------------------------------
+    // ---- readings ------------------------------------------------------------------------
 
     // The sweep kinds, named on the block the way a caller asks for them.
     using SensorSweep = capture::uhd::SensorSweep;
 
-    /*| contract: read the sensors the open device publishes, and the reference and timing
-            state beside them, on the calling thread. False, publishing nothing, where no
-            device is up or the device goes down mid-sweep. Full is every sensor and Brief the
-            ones start() measured as cheap. The sensors property answers from the sensor cache.
+    /*| contract: one sweep of the device's own readings, the kind asked for, on the calling
+            thread. False, reading nothing, where no device is up or the device goes down
+            mid-sweep. Full is every sensor and Brief the ones start() measured as cheap.
         invariant: _ctrlMutex is taken only to snapshot the device handle and the sensor
             names, and every read runs outside it. The snapshot is a shared handle. Teardown
             clears _deviceUp first, which aborts a sweep at its next read, and takes
@@ -1425,43 +1461,6 @@ environment.)">;
             control mutex.
         measured: on an N210 with a GPSDO a full sweep takes about 700 ms and a brief one
             about 4 ms. On a B205mini both take 4 ms.
-    */
-    bool readSensors(std::vector<SensorReading>& out, SensorSweep sweepKind = SensorSweep::Full) const {
-        if (!sweepDevice(out, sweepKind)) {
-            return false;
-        }
-        appendBlockReadings(out);
-        return true;
-    }
-
-    /*| contract: the sensors property's answer: the sensor cache's answer, the newest reading
-            of each id any sweep has landed, and the block's own readings. It makes no device
-            call. It waits only for a control write that holds the control mutex. It queues a
-            sweep of the kind asked for on the cache's thread. A reading reaches the first
-            request of either kind made after its sweep lands, which is a later request than
-            the one that queued the sweep. The first request after a start answers the brief
-            sweep the start made. A whole request made before any whole sweep has landed
-            answers the brief readings and a reading kSensorsWholePendingReading. False,
-            publishing nothing, when no device is up.
-        verified-by: controls.uhd-a-sensors-read-answers-from-the-cache
-        verified-by: uhd.sensor-sweep-beside-a-stream
-    */
-    bool cachedSensors(std::vector<SensorReading>& out, SensorSweep sweepKind) {
-        out.clear();
-        if (!_deviceUp.load(std::memory_order_acquire)) {
-            return false;
-        }
-        SensorCache::Answer held = _sensorCache.answer(sweepKind);
-        out                      = std::move(held.readings);
-        appendBlockReadings(out);
-        if (held.wholePending) {
-            out.push_back({.id = kSensorsWholePendingReading, .label = "Whole reading set", .value = "pending", .good = true, .brief = false});
-        }
-        return true;
-    }
-
-    /*| contract: one sweep of the device's own readings, the kind asked for, on the calling
-            thread, as readSensors states it and without the block's own readings.
     */
     bool sweepDevice(std::vector<SensorReading>& out, SensorSweep sweepKind) const {
         out.clear();
@@ -1479,54 +1478,141 @@ environment.)">;
         return usrp != nullptr && readDeviceSensors(out, *usrp, names, Direction::Receive, sweepKind, [this] { return _deviceUp.load(std::memory_order_acquire); });
     }
 
-    // The readings the block states itself beside a sweep, which read no device.
-    void appendBlockReadings(std::vector<SensorReading>& out) const {
-        appendReadings(out);
-        /*| frame: what the unit is, which no sensor reports, read once when the device was
-                opened, so it costs a poll nothing. It is a diagnostic.
-        */
-        if (const std::string what = identity(); !what.empty()) {
-            out.push_back({.id = "device_model", .label = "Device", .value = what, .good = true, .brief = false});
-        }
-    }
-
-    /*| contract: what this stream has lost, beside the device's own sensors, because a receiver
-            polls the reading set and has nowhere else to read it, and the analog filter the
-            device settled on. The overflows, the dropped samples and the filter are glance rows,
-            and the lost packets and markers are diagnostics.
-        frame: the filter is a reading because a frontend with a fixed filter states its width
-            and no control reaches it.
+    /*| contract: publish what this stream has lost and how it receives, as the Status values a
+            host reads: the overflows, the lost packets, the samples shed, the markers refused,
+            the waits for room, the transport and the analog filter the device settled on.
         frame: the three counts are different quantities. UHD raises one overflow event however
             much of the signal went with it, only the sample count says how much that was, and
-            rx_sequence_errors counts packets the link lost rather than a buffer that ran over.
+            sequence_errors counts packets the link lost rather than a buffer that ran over.
+        verified-by: controls.uhd-states-its-readings-as-status
     */
-    void appendReadings(std::vector<SensorReading>& out) const {
-        out.push_back({.id = "rx_overflows", .label = "Overflows", .value = std::format("{}", overflowEvents()), .good = true, .brief = true});
-        if (const std::string depth = recvDepth().describe(); !depth.empty()) {
-            out.push_back({.id = "rx_transport_depth", .label = "Receive transport", .value = depth, .good = true, .brief = false});
-        }
-        out.push_back(droppedSamplesReading(droppedSamples()));
-        out.push_back({.id = "rx_sequence_errors", .label = "Lost packets", .value = std::format("{}", sequenceErrors()), .good = true, .brief = false});
-        out.push_back(droppedMarkersReading(droppedTags()));
-        if (const double filterHz = analogBandwidthHz(); filterHz > 0.0) {
-            out.push_back(analogBandwidthReading(filterHz));
+    void publishReadings() {
+        this->publish("overflows", overflowEvents());
+        this->publish("sequence_errors", sequenceErrors());
+        this->publish(kDroppedSamplesSensor, droppedSamples());
+        this->publish(kDroppedMarkersSensor, static_cast<std::uint64_t>(droppedTags()));
+        const EdgeWaits w = edgeWaits();
+        this->publish("edge_waits", static_cast<std::uint64_t>(w.waits));
+        this->publish("edge_wait_time", w.seconds);
+        this->publish("edge_wait_longest", w.longestSeconds);
+        this->publish("overflows_after_wait", static_cast<std::uint64_t>(w.overflowsAfterWait));
+        const TransportDepth depth = recvDepth();
+        this->publish("transport_depth", depth.framesReading());
+        this->publish("socket_buffer", depth.bufferReading());
+        this->publish("current_bandwidth", analogBandwidthHz() > 0.0 ? analogBandwidthHz() : description::kNotRead);
+    }
+
+    /*| contract: the held set of device readings, as the device sensors of Status state it,
+            from the sensor thread. lo_locked and rssi are each a list of one entry per channel
+            of _channels where the frontend of the unit this start read lists the sensor, and
+            the empty list where it lists none, before the open has read a unit and from a
+            stop on. start() calls it with no reading once the open has read the unit: a
+            channel whose sensor the frontend lists reads unread or NaN until the first sweep.
+        verified-by: controls.uhd-a-frontend-without-rssi-states-and-reads-none,
+            controls.uhd-a-unit-states-the-sensors-it-lists
+    */
+    void publishSensors(std::span<const SensorReading> held) {
+        publishSensorReadings(held, _channels, Direction::Receive, {.loLocked = _loLockStated.load(std::memory_order_acquire), .rssi = _rssiStated.load(std::memory_order_acquire)}, [this](std::string_view key, gr::pmt::Value value) { this->publish(key, std::move(value)); });
+    }
+
+    /*| contract: publish each reading the unit states during a stream as not stated: every
+            device sensor unread, NaN or empty as publishSensorReadings leaves an empty set,
+            lo_locked and rssi the empty list, and transport_depth, socket_buffer and
+            current_bandwidth NaN. It clears _rssiStated and _loLockStated: the block holds no
+            unit whose frontend lists either. start() calls it at its entry, right behind its
+            write of starting and before the open, and stop() once the unit is released, behind
+            its state word. A stopped block reads what a starting one does, behind a run, behind
+            a failed start and at a second stop alike. The stream state, the counts and the
+            unit's facts are not touched.
+        why: a host reads the block for the length of the open, which lasts as long as the unit
+            takes to answer. The start states each reading itself and rests on no stop before
+            it. Under streaming a device sensor still reads not stated until the sensor
+            thread's first sweep.
+        why: analogBandwidthHz() keeps the last width across a stop for a caller that draws
+            the surface of a stopped radio. publishReadings() alone would state a filter no
+            open unit holds.
+        frame: start()'s thread before the sensor thread exists, and stop()'s after it is
+            joined.
+        trap: the case of a start that fails at its open holds the publish ahead of the open and
+            behind the state word, on a block that reads streaming at the entry. The lifecycle
+            enters a start at stopped or failed.
+        verified-by: controls.uhd-a-stop-reads-not-stated,
+            controls.uhd-a-start-that-fails-at-its-open-reads-not-stated
+    */
+    void publishNotStated() {
+        _rssiStated.store(false, std::memory_order_release);
+        _loLockStated.store(false, std::memory_order_release);
+        publishSensors({});
+        this->publish("transport_depth", description::kNotRead);
+        this->publish("socket_buffer", description::kNotRead);
+        this->publish("current_bandwidth", description::kNotRead);
+        _current.close(*this, {{kCurrentSampleRateSensor, description::kNotRead}, {kCurrentFrequencySensor, std::vector<double>{}}, {kCurrentLoOffsetSensor, std::vector<double>{}}});
+    }
+
+    void currentIs(std::string_view key, const gr::pmt::Value& value, std::string_view reason) { this->publish(key, value, reason); }
+
+    // The rate the device runs as current_sample_rate, with the reason where it lies further than kReadingToleranceHz from the rate set: the open writes the rate, and no other call does. The caller holds _ctrlMutex.
+    void stateRateLocked(const Settings& set) {
+        if (_rateActualHz > 0.0) {
+            _current.state(*this, kCurrentSampleRateSensor, _rateActualHz, holdsAsSet(_rateActualHz, set.sample_rate.value) ? std::string_view{} : text::kNearestRate);
         }
     }
+
+    /*| contract: state the tune and the LO offset the device holds as current_frequency and
+            current_lo_offset, outside the hook: refusal as the reason where the coverage or the
+            device refused the tune asked, and the tune in force where the tuner holds a value
+            further than kReadingToleranceHz from the one asked. The LO offset is the distance
+            _loOffsetHeldHz states, per listed channel, and the offset setting given, offsetHz,
+            the value it is compared with. The caller holds _ctrlMutex.
+        verified-by: controls.uhd-a-refused-retune-states-the-offset-in-force,
+            controls.uhd-a-reading-carries-the-device-figure-and-its-reason-past-the-tolerance
+    */
+    void stateTuneLocked(std::span<const double> want, std::span<const double> offsetHz, std::string_view refusal) {
+        if (_requestedFreqHz <= 0.0) {
+            return;
+        }
+        const std::vector<double> held  = heldEachLocked();
+        const bool                taken = eachHoldsAsSet(held, want);
+        _current.state(*this, kCurrentFrequencySensor, held, !refusal.empty() ? refusal : taken ? std::string_view{} : text::kTuneInForce);
+        const std::vector<double>& offsets = _loOffsetHeldHz;
+        const bool                 asked   = offsetHz.empty() || eachHoldsAsSet(offsets, offsetHz);
+        _current.state(*this, kCurrentLoOffsetSensor, offsets, asked ? std::string_view{} : !refusal.empty() ? refusal : text::kTuneInForce);
+    }
+
+    // The output port refused another tag: the marker count a host reads moves with it.
+    void droppedTagsMoved(std::size_t lostMarkers) { this->publish(kDroppedMarkersSensor, static_cast<std::uint64_t>(lostMarkers)); }
+
+    /*| contract: the stream state a host reads moves to word, by a publish alone.
+        verified-by: controls.uhd-states-its-readings-as-status
+    */
+    void streamStateIs(std::string_view word, std::string_view reason = {}) { this->publish(kStreamStateSensor, std::string(word), reason); }
 
     /*| contract: the receive transport in use: the frames and socket buffer the open address
-            asked for or UHD's defaults for the kind, the frame the streamer chose, and the rate
-            in force. No frame before the streamer exists or after it has gone.
+            asked for, by the caller or by the B2xx rule, or UHD's defaults for the kind, the
+            frame the streamer chose, and the rate in force. No frame before the streamer exists
+            or after it has gone. A unit another block of the process opened first runs on that
+            block's transport: the reading says so and gives no frame count.
         verified-by: controls.uhd-the-receive-depth-is-stated-in-time
     */
-    RecvDepth recvDepth() const {
+    TransportDepth recvDepth() const {
         std::lock_guard lock(_ctrlMutex);
-        return recvDepthFor(_recvFramesAsked, _recvBuffAsked, _openTruth.deviceKind, _maxRecvSamples, _rateActualHz, _wireFormat);
+        return recvDepthFor(_recvFramesAsked, _recvBuffAsked, _openTruth.deviceKind, _maxRecvSamples, _rateActualHz, _wireFormat, _recvFramesByRule, _channels.size(), _joined);
     }
 
-    // The unit's own name, as the device stated it when this block opened it.
+    // The unit's own name, as the device stated it when this block opened it, as one line for a log.
     std::string identity() const {
         std::lock_guard lock(_ctrlMutex);
         return _openTruth.describe();
+    }
+
+    // The unit's facts as the device stated them when this block opened it, each a reading.
+    void publishUnit() {
+        DeviceTruth truth;
+        {
+            std::lock_guard lock(_ctrlMutex);
+            truth = _openTruth;
+        }
+        publishUnitFacts(truth, [this](std::string_view key, gr::pmt::Value value) { this->publish(key, std::move(value)); });
     }
 
     // ---- lifecycle -------------------------------------------------------------------
@@ -1534,51 +1620,62 @@ environment.)">;
     // The address this block opens the device with, the settings folded into the caller's
     // selector.
     ::uhd::device_addr_t openAddress() const {
-        return ::uhd::device_addr_t(withDeviceArgs(device_parameter.value, master_clock_rate.value, Direction::Receive, recv_frame_size, num_recv_frames, recv_buff_size));
+        return ::uhd::device_addr_t(withDeviceArgs(settings.device_parameter.value, settings.master_clock_rate.value, Direction::Receive, settings.recv_frame_size, settings.num_recv_frames, settings.recv_buff_size));
     }
 
-    /*| contract: answer a control write of a setting the run holds fixed: true where the value
-            asked is the value in force, and false otherwise, with the setting named on
-            standard error. Nothing is written either way.
+    /*| contract: open the unit the settings name and write every setting to it: the reference
+            and timing selections, the subdevice spec, the rate, the connector, the tune, the
+            gain mode, the gains, the filter, the two corrections and the device time. Each value
+            the device took that differs from the value set is published beside it, with the
+            reason, and a value the device refuses fails the start with the reason.
+        frame: core applies the values set while stopped on this thread before start(), and
+            start() reads the Settings member before the consumer thread exists.
+        invariant: the dead flag of the run before is cleared ahead of the first throw. Core
+            runs stop() behind a start that throws, and that stop states stopped, whatever
+            ended the run before.
+        verified-by: controls.uhd-a-start-fails-on-a-refused-tune,
+            controls.uhd-a-start-that-throws-behind-a-dead-stream-reads-stopped
     */
-    static bool keptForRun(std::string_view setting, const std::string& asked, const std::string& inForce) {
-        if (asked == inForce) {
-            return true;
-        }
-        std::fprintf(stderr, "[uhd::Source] %s is fixed while the block runs and keeps '%s'; a write applies while the block is stopped\n", std::string(setting).c_str(), inForce.c_str());
-        return false;
-    }
-
     void start() {
-        const double askedRateHz = sample_rate.value;
-        if (const auto refusal = channelsRefusal(channels.value, out2.isConnected(), "out2"); refusal.has_value()) {
+        _streamDead.store(false, std::memory_order_release);
+        _stopping.store(false, std::memory_order_release);
+        const Settings& cfg         = settings;
+        const double    askedRateHz = cfg.sample_rate.value;
+        streamStateIs(stream_state::kStarting); // ahead of each value put back
+        publishNotStated();
+        forgetOtherUnit();
+        if (const auto refusal = channelsRefusal(cfg.channels.value, out2.isConnected(), "out2"); refusal.has_value()) {
             throwStartFailure("uhd::Source", *refusal);
         }
-        _channels.assign(channels->begin(), channels->end());
+        _channels.assign(cfg.channels->begin(), cfg.channels->end());
         noteOutputAtStart(*this);
         _lastTagTimeNs = 0;
-        _streamDead.store(false, std::memory_order_release);
         _overflows.store(0, std::memory_order_relaxed);
         _seqErrors.store(0, std::memory_order_relaxed);
         _dropped.store(0, std::memory_order_relaxed);
+        _edgeWaits.store(0, std::memory_order_relaxed);
+        _edgeWaitNs.store(0, std::memory_order_relaxed);
+        _edgeWaitMaxNs.store(0, std::memory_order_relaxed);
+        _overflowsAfterWait.store(0, std::memory_order_relaxed);
         // A fresh multi_usrp holds none of the previous device's state, so nothing an
         // applier wrote before is still in force.
         _freqWrittenHz.reset();
+        _freqWrittenOthersHz.clear();
         _loOffsetWrittenHz.reset();
         _rateWrittenHz.reset();
-        _gainWrittenDb.reset();
-        _bwWrittenHz.reset();
+        _gainsWritten.forget();
+        _bwWrittenHz.clear();
+        _bwEachHz.clear();
+        _bwAskedHz.clear();
         _agcWritten.reset();
+        _agcOn.clear();
         _antennaWritten.reset();
-        // Including the elements a caller moved while an automatic loop held the gain path:
-        // the next device may not name them, and it holds none of this one's state.
-        _heldGains.clear();
         _rateActualHz         = 0.0;
         _bwCurHz              = 0.0;
         _filterFollowsRate    = false;
         _tunedRfHz            = 0.0;
-        _loOffsetHz           = 0.0;
-        _refLockWaitMs        = 0.0;
+        _loOffsetHz.clear();
+        _loOffsetHeldHz.clear();
         _maxRecvSamples       = 0UZ;
         _agcUnavailableLogged = false;
         _clockSetPending.store(false, std::memory_order_release);
@@ -1591,29 +1688,56 @@ environment.)">;
             _tuneResults.clear();
         }
         _tuneResultsPosted.store(0, std::memory_order_release);
-        _tuneRequests = 0;
+        _tuneRequests.store(0, std::memory_order_release);
         _retunesOpen.store(0, std::memory_order_release);
-        _wireFormat           = validWireFormat(wire_format.value);
-        _surfaceAgc.store(gain_mode.value, std::memory_order_release);
+        _frequencyInForceHz.store(std::numeric_limits<double>::quiet_NaN(), std::memory_order_release);
+        _secondFrequencyInForceHz.store(std::numeric_limits<double>::quiet_NaN(), std::memory_order_release);
+        _wireFormat           = validWireFormat(cfg.wire_format.value);
+        _surfaceAgc.store(!cfg.gain_mode->empty() && cfg.gain_mode->front(), std::memory_order_release);
+        _deviceTime.store(cfg.device_time.value, std::memory_order_release);
         awaitReleases();
+        TransportChoice               transport;
+        ::uhd::usrp::multi_usrp::sptr opened;
         try {
-            _usrp = ::uhd::usrp::multi_usrp::make(openAddress());
+            transport = withB2xxRecvTransport(openAddress().to_string(), askedRateHz, _wireFormat, _channels.size(), findUnitsFor);
+            opened    = ::uhd::usrp::multi_usrp::make(::uhd::device_addr_t(transport.kwargs));
         } catch (const std::exception& e) {
-            _usrp.reset();
-            throwStartFailure("uhd::Source", std::format("uhd make({}): {}", device_parameter.value, e.what()));
+            throwStartFailure("uhd::Source", text::callFailed(std::format("multi_usrp::make {}", cfg.device_parameter.value), e.what()));
+        }
+        /*| invariant: from here through its write of streaming the start holds _startMutex,
+                and stop() raises _stopping and passes the mutex ahead of its teardown. The
+                opened handle stays in a local until the start holds the mutex and has tested
+                for a stop, and _usrp takes it under _ctrlMutex behind that test, so a stop
+                whose teardown runs beside the open finds no handle and reads none this
+                thread writes. A stop ahead of the test ends the start here, with the handle
+                released and stopped written. A stop behind it waits. One that arrives ahead
+                of the end of the reference wait ends that wait within one poll, where the
+                start waits at all, and the start then releases the handle and writes
+                stopped; behind the wait the start writes streaming and starts its threads,
+                and the stop joins them and writes the last word.
+            invariant: no device-free case runs this hold: no start of the cases passes the
+                open, which is UHD's own.
+            frame: the mutex is held across the device calls that write the references, read
+                the control surface, configure the unit and build the streamer, each as long
+                as UHD takes to answer, and across the reference wait, which a raised
+                _stopping ends within one poll. A stop waits for the device call in flight
+                and each one behind it.
+        */
+        std::unique_lock lastSteps(_startMutex);
+        if (stopArrivedInStart(_stopping, this->state())) {
+            opened.reset();
+            streamStateIs(stream_state::kStopped);
+            return;
         }
         {
             // The address parsed for the open above, so it parses here.
-            const ::uhd::device_addr_t address = openAddress();
+            const ::uhd::device_addr_t address(transport.kwargs);
             std::lock_guard            lock(_ctrlMutex);
-            _joined          = heldElsewhere(*_usrp);
-            _recvFramesAsked = addressNumber(address, "num_recv_frames");
-            _recvBuffAsked   = addressNumber(address, "recv_buff_size");
-        }
-
-        if (stopArrivedDuringOpen(this->state())) {
-            _usrp.reset();
-            return;
+            _usrp             = std::move(opened);
+            _joined           = heldElsewhere(*_usrp);
+            _recvFramesAsked  = addressNumber(address, "num_recv_frames");
+            _recvFramesByRule = transport.framesByRule;
+            _recvBuffAsked    = addressNumber(address, "recv_buff_size");
         }
 
         /*| invariant: the reference and the timing selection are written before anything
@@ -1625,12 +1749,12 @@ environment.)">;
         {
             std::lock_guard lock(_ctrlMutex);
             applyReferenceSourcesLocked();
-            subdevFailure = applySubdevSpec(*_usrp, Direction::Receive, subdev.value);
+            subdevFailure = applySubdevSpec(*_usrp, Direction::Receive, cfg.subdev.value);
             if (subdevFailure.empty()) {
                 try {
-                    subdevFailure = channelsRefusal(channels.value, out2.isConnected(), "out2", _usrp->get_rx_num_channels()).value_or(std::string{});
+                    subdevFailure = channelsRefusal(cfg.channels.value, out2.isConnected(), "out2", _usrp->get_rx_num_channels()).value_or(std::string{});
                 } catch (const std::exception& e) {
-                    subdevFailure = std::format("uhd get_rx_num_channels: {}", e.what());
+                    subdevFailure = text::callFailed("get_rx_num_channels", e.what());
                 }
             }
         }
@@ -1660,43 +1784,51 @@ environment.)">;
             _bwMaxHz      = _openTruth.bwMaxHz;
             _bwCurHz      = _openTruth.bwCurHz;
             _agcSupported = _openTruth.hasAgc;
+            _rssiStated.store(_openTruth.listsChannelSensor("rssi"), std::memory_order_release);
+            _loLockStated.store(_openTruth.listsChannelSensor("lo_locked"), std::memory_order_release);
             _clockSources = _openTruth.clockSources;
             _timeSources  = _openTruth.timeSources;
             takeClockInForceLocked();
             publishSurfaceLocked();
         }
         if (!truthFailure.empty()) {
-            failStartOnOpenDevice(std::format("uhd read the control surface of {}: {}", device_parameter.value, truthFailure));
+            failStartOnOpenDevice(text::callFailed("control surface read", truthFailure));
         }
+        publishUnit();
+        publishSensors({}); // until the first sweep: unread or NaN for each channel of a list the frontend lists
 
         // The coverage is read per rate by applySampleRate below; this is where the tuner
         // sits until a request is accepted, and what a refused request forwards.
         _freqRanges.clear();
         try {
             _appliedFreqHz = _usrp->get_rx_freq(_channels.front());
+            _appliedOthersHz.clear();
+            for (std::size_t i = 1UZ; i < _channels.size(); ++i) {
+                _appliedOthersHz.push_back(_usrp->get_rx_freq(_channels[i]));
+            }
         } catch (const std::exception&) {
             _appliedFreqHz = 0.0;
+            _appliedOthersHz.assign(_channels.size() - 1UZ, 0.0);
         }
 
         // The set of sensors stays fixed while the device is open. The names are
         // enumerated once, and each tick reads the values alone.
-        _sensorNames = sensorNamesOf(*_usrp, Direction::Receive, "uhd::Source", kBriefSensorLimitMs, AlwaysLive{}, _channels.front());
+        _sensorNames        = sensorNamesOf(*_usrp, Direction::Receive, "uhd::Source", kBriefSensorLimitMs, AlwaysLive{}, _channels.front());
+        _sensorNames.others = {std::next(_channels.begin()), _channels.end()};
 
         if (const std::string refusal = applySampleRate(); !refusal.empty()) {
-            sample_rate = askedRateHz; // the next start asks for the request again
             failStartOnOpenDevice(refusal);
         }
-        applyAntenna();
-        if (const std::string refusal = applyFrequency(); !refusal.empty()) {
-            sample_rate = askedRateHz; // the next start asks for the request again
+        if (const std::string refusal = writeSettingsAtOpen(cfg); !refusal.empty()) {
             failStartOnOpenDevice(refusal);
         }
-        applyAgc(); // before gains: manual gain writes are skipped while AGC holds them
-        applyGain();
-        _refLockWaitMs = capture::uhd::waitForReference(*_usrp, "uhd::Source").waitedMs;
+        std::ignore = capture::uhd::waitForReference(*_usrp, "uhd::Source", kRefLockLimitMs, 25.0, [this] { return !_stopping.load(std::memory_order_acquire); });
+        if (stopArrivedInStart(_stopping, this->state())) {
+            endStartForAStop(); // the stop waits at _startMutex
+            return;
+        }
 
         if (const std::string overflow = autoClockOverflowOf(askedRateHz); !overflow.empty()) {
-            sample_rate = askedRateHz; // the next start asks for the request again
             failStartOnOpenDevice(overflow);
         }
         std::string conflict;
@@ -1733,27 +1865,100 @@ environment.)">;
                 startStreamLocked();
             }
         } catch (const std::exception& e) {
-            failStartOnOpenDevice(std::format("uhd rx stream: {}", e.what()));
+            failStartOnOpenDevice(text::callFailed("get_rx_stream", e.what()));
         }
         if (!conflict.empty()) {
-            sample_rate = askedRateHz; // the next start asks for the request again
             failStartOnOpenDevice(conflict);
         }
 
-        _heldForRun = heldForRun(*this);
+        publishTakenAtOpen(cfg);
+        publishReadings();
         _deviceUp.store(true, std::memory_order_release);
+        publishRadio(); // the open unit's description, before the consumer thread publishes any
         startThreads();
-        /*| frame: the brief sweep the first sensors request answers with, made here on an
-                open device and before the first answer. */
+        streamStateIs(stream_state::kStreaming);
+        lastSteps.unlock();
+        /*| frame: the brief sweep the first read of the device sensors answers, made here on an open
+                device. A stop that waited at _startMutex goes on beside it, and ends it as it
+                ends any sweep. */
         std::ignore = _sensorCache.fill(SensorSweep::Brief);
         offerControlProperties(*this);
+    }
+
+    /*| contract: write the settings start() owes the open device after the rate, in the order
+            the appliers need: the connector, the tune, the automatic gain mode before the
+            gains, the overall gain, the element gains, the filter, the two corrections. It
+            answers the reason for the first value the device refused, or an empty string.
+        why: a value the device cannot take at the open fails the start: a connector the unit
+            does not list, a tune outside its coverage, an automatic gain mode on a frontend
+            without one, a filter or an element the unit does not have, a frequency or a width
+            outside the ranges UHD states, as heldValuesRefusal() states, and on
+            a unit that holds the LO, the filter and the corrections once for the direction a
+            list of them whose entries differ, as differingEntriesRefusal() states.
+        verified-by: controls.uhd-a-start-fails-on-a-refused-tune
+    */
+    std::string writeSettingsAtOpen(const Settings& cfg) {
+        std::lock_guard lock(_ctrlMutex);
+        if (_usrp == nullptr) {
+            return {}; // teardown resets the handle under this mutex
+        }
+        if (holdsOneFrontendPerDirection(_openTruth)) {
+            for (const auto& refusal : {differingEntriesRefusal("frequency", cfg.frequency.value, _openTruth), differingEntriesRefusal("lo_offset", cfg.lo_offset.value, _openTruth),
+                     differingEntriesRefusal("bandwidth", cfg.bandwidth.value, _openTruth), differingEntriesRefusal("dc_offset_correction", cfg.dc_offset_correction.value, _openTruth),
+                     differingEntriesRefusal("iq_balance_correction", cfg.iq_balance_correction.value, _openTruth)}) {
+                if (refusal.has_value()) {
+                    return *refusal;
+                }
+            }
+        }
+        if (const auto refusal = heldValuesRefusal(cfg.frequency.value, cfg.frequency_correction.value, cfg.lo_offset.value, cfg.bandwidth.value, _rateActualHz, _openTruth, _freqRanges); refusal.has_value()) {
+            return *refusal;
+        }
+        if (const std::string refusal = applyAntennasLocked(cfg.input.value); !refusal.empty()) {
+            return refusal;
+        }
+        if (const std::string refusal = applyFrequencyLocked(cfg); !refusal.empty()) {
+            return refusal;
+        }
+        if (const std::string refusal = applyAgcLocked(cfg.gain_mode.value); !refusal.empty()) {
+            return refusal; // before the gains: manual gain writes are skipped while the loop holds them
+        }
+        if (const std::string refusal = applyGainLocked(boundedGains(_openTruth, cfg.gains.value)); !refusal.empty()) {
+            return refusal;
+        }
+        if (const std::string refusal = applyElementGainsLocked(boundedElementGains(_openTruth, cfg.gain_elements.value, "uhd::Source")); !refusal.empty()) {
+            return refusal;
+        }
+        if (std::ranges::any_of(cfg.bandwidth.value, [](double hz) { return hz > 0.0; })) {
+            if (const std::string refusal = applyBandwidthSettingLocked(cfg.bandwidth.value); !refusal.empty()) {
+                return refusal;
+            }
+        }
+        return applyCorrectionsLocked(cfg.dc_offset_correction.value, cfg.iq_balance_correction.value, true, true);
+    }
+
+    /*| contract: state the rate, the tune and the LO offset the open device holds as the
+            current_ readings, and the description of the unit. The filter it settled on goes
+            out as current_bandwidth behind this.
+    */
+    void publishTakenAtOpen(const Settings& cfg) {
+        std::lock_guard lock(_ctrlMutex);
+        _current.open();
+        stateRateLocked(cfg);
+        stateTuneLocked(cfg.frequency.value, cfg.lo_offset.value, {});
+        std::size_t channels = 0UZ;
+        try {
+            channels = _usrp == nullptr ? 0UZ : _usrp->get_rx_num_channels();
+        } catch (const std::exception&) { // the description then states the widest count
+        }
+        std::lock_guard probed(_probedMutex);
+        _probed = {.probed = true, .truth = _openTruth, .coverage = statedFrequencyRanges(_openTruth, _freqRanges), .rateHz = _rateActualHz, .channels = channels, .deviceParameter = cfg.device_parameter.value};
     }
 
     /*| contract: end a start that has opened the device. The control thread and the consumer
             thread are joined, the streamer and the device go to the releasing thread as a stop
             hands them over, and a StartFailure carrying reason leaves the call. The next open
             waits for the release.
-        verified-by: controls.uhd-a-thread-that-does-not-start-ends-the-start
     */
     [[noreturn]] void failStartOnOpenDevice(std::string_view reason, std::source_location where = std::source_location::current()) {
         std::ignore = hardwareTeardown();
@@ -1763,20 +1968,20 @@ environment.)">;
     /*| contract: start the control thread, the sensor cache's thread and then the consumer thread
             on the open device. A thread the system does not start ends the start through
             failStartOnOpenDevice, which joins the threads that are running.
-        verified-by: controls.uhd-a-thread-that-does-not-start-ends-the-start
     */
     void startThreads() {
         try {
             _control.start("uhdctl", this->name.value);
-            _sensorCache.start(this->name.value, [this](std::vector<SensorReading>& out, SensorSweep kind) { return sweepDevice(out, kind); });
+            _sensorCache.start(
+                this->name.value, [this](std::vector<SensorReading>& out, SensorSweep kind) { return sweepDevice(out, kind); }, [this](const std::vector<SensorReading>& held) { publishSensors(held); });
             _consumer.clearStop();
-            _consumer.thread = std::thread([this, priority = thread_priority.value, processor = cpu.value] {
+            _consumer.thread = std::thread([this, priority = settings.thread_priority.value, processor = settings.cpu.value] {
                 nameStreamingThread("uhd", this->name.value);
                 std::ignore = placeStreamingThread("uhd::Source", "receive", priority, processor);
                 consumerLoop();
             });
         } catch (const std::system_error& e) {
-            failStartOnOpenDevice(std::format("uhd could not start a thread: {}", e.what()));
+            failStartOnOpenDevice(text::callFailed("std::thread", e.what()));
         }
     }
 
@@ -1788,8 +1993,8 @@ environment.)">;
             says the writes belong.
     */
     void applyReferenceSourcesLocked() {
-        const std::string& wantClock = clock_source.value;
-        const std::string& wantTime  = time_source.value;
+        const std::string& wantClock = settings.clock_source.value;
+        const std::string& wantTime  = settings.time_source.value;
         if ((wantClock.empty() && wantTime.empty()) || _joined) {
             return;
         }
@@ -1800,10 +2005,40 @@ environment.)">;
         }
     }
 
+    /*| contract: release the device and state the stream stopped, or failed where the
+            consumer thread found the stream dead during this start, with the counts it reached
+            and each reading of the stream not stated. A stop behind a failed start and a
+            second stop publish the same.
+        invariant: the state word is written ahead of the counts and of each not-stated value.
+            One get() of the word and the readings that reads streaming holds no value the stop
+            put back; a host that reads key by key reads the word again behind the readings. The
+            counts are final once stop() returns.
+        verified-by: controls.uhd-a-stop-reads-not-stated,
+            controls.uhd-a-stop-waits-for-a-start-behind-its-open
+    */
     void stop() {
+        passStartInItsLastSteps(_stopping, _startMutex);
         if (hardwareTeardown()) {
             this->publishEoS();
         }
+        if (_streamDead.load(std::memory_order_acquire)) {
+            streamStateIs(stream_state::kFailed, text::kStreamingStopped);
+        } else {
+            streamStateIs(stream_state::kStopped);
+        }
+        publishReadings();
+        publishNotStated();
+    }
+
+    /*| contract: end a start behind its reference wait for a stop that arrived behind its
+            first test: the device goes to the releasing thread as a stop hands it over, and
+            the state reads stopped. Nothing throws. The caller holds _startMutex.
+        why: the stop waits at _startMutex behind this start, and the start releases the
+            device as the stop would.
+    */
+    void endStartForAStop() {
+        std::ignore = hardwareTeardown();
+        streamStateIs(stream_state::kStopped);
     }
 
     /*| contract: ends the receive and releases the device. It runs once per open device and
@@ -1848,7 +2083,7 @@ environment.)">;
         _maxRecvSamples = 0UZ;
         _tunedRfHz      = 0.0;
         publishSurfaceLocked();
-        return hadDevice;
+        return hadDevice; // _probed stays: the check keeps the unit the text names
     }
 
     gr::work::Result work(std::size_t requestedWork = std::numeric_limits<std::size_t>::max()) noexcept {
@@ -1856,140 +2091,378 @@ environment.)">;
             return {requestedWork, 0UZ, gr::work::Status::DONE};
         }
         if (_deviceUp.load(std::memory_order_acquire) && _streamDead.load(std::memory_order_acquire)) {
-            this->emitErrorMessage("work()", "UHD stream dead (persistent recv timeouts — unplug?)");
+            streamStateIs(stream_state::kFailed, text::kStreamingStopped);
+            this->emitErrorMessage("work()", std::format("{}: recv {}", text::kStreamingStopped, text::kTimedOut));
             this->requestStop();
             return {requestedWork, 0UZ, gr::work::Status::DONE};
         }
         return {requestedWork, 0UZ, gr::work::Status::OK};
     }
 
-    // ---- staged settings (drained on the consumer thread) ----------------------------
+    // ---- settings hook (applied on the consumer thread) ------------------------------
 
-    /*| contract: runs on the consumer thread, which copies the live settings out and stages
-            them on the control thread.
-        contract: the gain is bounded here, and a gain the bound moved is written back into
-            rx_gains here, before the control thread writes the bounded value to the device.
-        invariant: nothing forwards the frequency from here. The consumer thread places the
-            frequency tag on the first sample the tune reaches, from what the control thread
-            hands back.
-        verified-by: controls.uhd-a-retune-forwards-nothing-ahead-of-its-samples
+    /*| role: the keys of one batch the hook has written to the device so far, for a write-back
+            before a later key fails.
     */
-    void settingsChanged(const gr::property_map& /*oldSettings*/, gr::property_map& newSettings, gr::property_map& /*forwardSettings*/) {
-        const ControlSurfaceCheck<Source> surfaceCheck{*this}; // sends a moved surface once the body has let go of its locks
-        if (newSettings.contains("gain_mode")) {
-            _surfaceAgc.store(gain_mode.value, std::memory_order_release);
-        }
-        // The atomic rather than the handle: the handle is written under the control mutex
-        // this test does not hold, and reading it here races that write.
-        if (!_deviceUp.load(std::memory_order_acquire)) {
-            return;
-        }
-        if (_heldForRun.has_value()) {
-            refuseRunningWrites(*this, *_heldForRun, newSettings, "uhd::Source");
-        }
-        if (newSettings.contains("frequency") || newSettings.contains("frequency_correction") || newSettings.contains("lo_offset")) {
-            if (!frequency->empty()) {
-                const std::uint64_t request = ++_tuneRequests;
-                _control.post(kControlFrequency, [this, request, want = frequency->front(), ppm = frequency_correction.value, offset = lo_offset.value] { retune(request, want, ppm, offset); });
+    struct WrittenInBatch {
+        bool antenna     = false;
+        bool gainMode    = false;
+        bool gain        = false;
+        bool elements    = false;
+        bool bandwidth   = false;
+        bool corrections = false;
+    };
+
+    /*| contract: write the keys a failing batch already wrote back to the device from old, in
+            the order the appliers need, so the device holds what the settings return to. The
+            caller holds _ctrlMutex with the device live. A write-back the device refuses is
+            stated on stderr, as there is no key left to fail.
+    */
+    void writeBackLocked(const WrittenInBatch& written, const Settings& old) {
+        std::string refused;
+        const auto  note = [&refused](std::string why) {
+            if (refused.empty()) {
+                refused = std::move(why);
             }
+        };
+        if (written.antenna) {
+            note(applyAntennasLocked(old.input.value));
         }
-        if (newSettings.contains("rx_gains") && !rx_gains->empty()) {
-            _control.post(kControlGain, [this, want = boundGainSetting()] { applyGainOf(want); });
+        if (written.gainMode) {
+            note(applyAgcLocked(old.gain_mode.value));
         }
-        if (newSettings.contains("gain_mode")) {
-            const std::optional<double> overall = rx_gains->empty() ? std::nullopt : std::optional<double>(rx_gains->front());
-            _control.post(kControlAgc, [this, on = gain_mode.value, overall] {
-                applyAgcOf(on);
-                if (!on) {
-                    applyGainReleaseOf(overall); // the overall gain, then every element the loop was holding
-                }
-            });
+        if (written.gain) {
+            note(applyGainLocked(boundedGains(_openTruth, old.gains.value)));
         }
-        if (newSettings.contains("rx_antennae") && !rx_antennae->empty()) {
-            _control.post(kControlAntenna, [this, names = rx_antennae.value] {
-                std::ignore = applyAntennasOf(names);
-                publishControlSurface(*this); // a landed write moves the surface's default
-            });
+        if (written.elements) {
+            note(applyElementGainsLocked(boundedElementGains(_openTruth, old.gain_elements.value, "uhd::Source")));
+        }
+        if (written.bandwidth) {
+            note(applyBandwidthSettingLocked(old.bandwidth.value));
+        }
+        if (written.corrections) {
+            note(applyCorrectionsLocked(old.dc_offset_correction.value, old.iq_balance_correction.value, true, true));
+        }
+        if (!refused.empty()) {
+            std::fprintf(stderr, "[uhd::Source] the device refused a write-back after a failed setting (%s); it may hold a value of that batch\n", refused.c_str());
         }
     }
 
-    // ---- device-specific appliers (log-and-continue: see class comment) --------------
+    /*| contract: connector, gain mode, both gain spellings, filter and corrections that the
+            write-back restored take their values from old. No value is published from the hook.
+    */
+    static void assignWrittenBack(Settings& s, const WrittenInBatch& written, const Settings& old) {
+        if (written.antenna) {
+            s.input = old.input.value;
+        }
+        if (written.gainMode) {
+            s.gain_mode = old.gain_mode.value;
+        }
+        if (written.gain || written.elements) {
+            s.gains         = old.gains.value;
+            s.gain_elements = old.gain_elements.value;
+        }
+        if (written.bandwidth) {
+            s.bandwidth = old.bandwidth.value;
+        }
+        if (written.corrections) {
+            s.dc_offset_correction  = old.dc_offset_correction.value;
+            s.iq_balance_correction = old.iq_balance_correction.value;
+        }
+    }
 
-    /*| contract: tune where the frequency, frequency_correction and lo_offset settings say,
-            and answer why the start fails, or an empty string. A tune the coverage or the
-            device refuses fails the start, as the sink's does, and leaves frequency on the
-            request. Called by start() alone, before the consumer thread drains any setting.
-        why: the settings are read here before the drain runs. A retune while streaming takes
-            the values the drain copied out, and every control path reads the mirrors.
+    /*| contract: write each changed setting to the device while it is up, assign the value the
+            device took, and fail the key the device refuses. A batch on a closed device stands
+            for the next start. The connector, the automatic gain mode, the gains, the filter, the
+            two corrections and the device time are written here; a key the device refuses after
+            the batch wrote earlier keys fails once those keys are written back from old.
+        contract: a change of frequency, frequency_correction or lo_offset is posted to the
+            control thread once every other key has landed, and the hook does not wait for it.
+            A frequency_correction change beside an empty frequency retunes the tune in force,
+            the frequency before the batch, with the new correction.
+            The control thread publishes the frequency the tuner holds, or the refusal as the
+            reason, and the consumer thread places the frequency tag on the first sample the
+            tune reached. Nothing forwards the frequency from here.
+        frame: runs on the consumer thread while the block runs, and on a host's thread for a
+            block no graph holds.
+        trap: a write here waits for _ctrlMutex, which a retune on the control thread holds for
+            the length of its device call, about 100 ms on a B205mini. A batch that carries only
+            tune keys takes no lock.
+        verified-by: controls.uhd-a-settings-pass-never-waits-on-a-tune
+        verified-by: controls.uhd-a-refused-gain-mode-leaves-the-surface-mode
+        verified-by: controls.uhd-a-correction-retunes-a-running-source-on-its-tune
+    */
+    void applySettings(Settings& s, const Settings& old) {
+        const ControlSurfaceCheck<Source> surfaceCheck{*this}; // sends a moved surface once the body has let go of its locks
+        const HeldKept                    kept{*this, s};
+        const bool atSetUp = !_hookSetUp;
+        _hookSetUp         = true;
+        const EmptyFrequencyKeepsTune<Settings> keepTune{s, old, atSetUp}; // an empty frequency takes the tune in force on every return
+        // The atomic rather than the handle: the handle is written under the control mutex
+        // this test does not hold, and reading it here races that write.
+        keepWhereEmpty(s, old); // an empty per-channel list changes nothing
+        if (!_deviceUp.load(std::memory_order_acquire)) {
+            _surfaceAgc.store(!s.gain_mode->empty() && s.gain_mode->front(), std::memory_order_release);
+            landOnUnitRead(s);
+            return;
+        }
+        const bool deviceKeys = s.input.changed() || s.gain_mode.changed() || s.gains.changed() || s.gain_elements.changed() || s.bandwidth.changed() || s.dc_offset_correction.changed()
+                                || s.iq_balance_correction.changed() || s.device_time.changed();
+        if (deviceKeys && !applyDeviceKeys(s, old)) {
+            return;
+        }
+        // Once the keys stand: a refused gain_mode leaves the surface on the mode in force.
+        _surfaceAgc.store(!s.gain_mode->empty() && s.gain_mode->front(), std::memory_order_release);
+        // A correction beside an empty frequency retunes the tune in force, which old states.
+        const std::vector<double>& want = s.frequency->empty() && s.frequency_correction.changed() ? old.frequency.value : s.frequency.value;
+        if ((s.frequency.changed() || s.frequency_correction.changed() || s.lo_offset.changed()) && !want.empty()) {
+            const std::uint64_t request = _tuneRequests.fetch_add(1, std::memory_order_acq_rel) + 1U;
+            _control.post(kControlFrequency, [this, request, want, ppm = s.frequency_correction.value, offset = s.lo_offset.value] { retune(request, want, ppm, offset); });
+        }
+    }
+
+    // At each return of the hook, the settings it leaves go to _heldSettings.
+    struct HeldKept {
+        Source&         block;
+        const Settings& s;
+        HeldKept(Source& owner, const Settings& settings) : block(owner), s(settings) {}
+        HeldKept(const HeldKept&)            = delete;
+        HeldKept& operator=(const HeldKept&) = delete;
+        ~HeldKept() {
+            std::lock_guard lock(block._probedMutex);
+            block._heldSettings = s;
+        }
+    };
+
+    // The per-channel lists other than frequency, gains and input take the value held where a batch empties them.
+    static void keepWhereEmpty(Settings& s, const Settings& old) {
+        if (s.gain_mode->empty()) {
+            s.gain_mode = old.gain_mode.value;
+        }
+        if (s.lo_offset->empty()) {
+            s.lo_offset = old.lo_offset.value;
+        }
+        if (s.bandwidth->empty()) {
+            s.bandwidth = old.bandwidth.value;
+        }
+        if (s.dc_offset_correction->empty()) {
+            s.dc_offset_correction = old.dc_offset_correction.value;
+        }
+        if (s.iq_balance_correction->empty()) {
+            s.iq_balance_correction = old.iq_balance_correction.value;
+        }
+    }
+
+    /*| contract: at the entry of a start whose device_parameter is not the one the unit last
+            read was read under, the block forgets that unit and serves the description of none,
+            which the check already follows.
+        why: core refuses a publish from the settings hook, so the text cannot move in the batch
+            that changes device_parameter.
+        verified-by: controls.uhd-a-stop-keeps-the-unit-read-until-the-device-changes
+    */
+    void forgetOtherUnit() {
+        {
+            std::lock_guard lock(_probedMutex);
+            if (!_probed.probed || _probed.deviceParameter == settings.device_parameter.value) {
+                return;
+            }
+            _probed = {};
+        }
+        publishRadio();
+    }
+
+    // The hook of a stopped block lands its snap values on the unit last read, as landedOnUnit() states.
+    void landOnUnitRead(Settings& s) const {
+        std::lock_guard lock(_probedMutex);
+        if (_probed.probed && _probed.deviceParameter == s.device_parameter.value) {
+            landedOnUnit(s, {.probed = true, .truth = &_probed.truth, .coverage = _probed.coverage, .rateHz = _probed.rateHz, .channels = _probed.channels});
+        }
+    }
+
+    /*| contract: the body of the hook for the keys written here rather than on the control
+            thread. It answers whether the batch stands; a key it failed answers false.
+    */
+    bool applyDeviceKeys(Settings& s, const Settings& old) {
+        // Each applier writes nothing where teardown has reset the handle under this mutex,
+        // and the bounds are still assigned from the record the open read.
+        std::lock_guard lock(_ctrlMutex);
+        WrittenInBatch  written;
+        const auto     failAfterWriteBack = [this, &s, &written, &old](const auto& member, std::string_view why) {
+            writeBackLocked(written, old);
+            assignWrittenBack(s, written, old);
+            this->fail(member, why);
+            return false;
+        };
+        if (s.input.changed()) {
+            if (const std::string refusal = applyAntennasLocked(s.input.value); !refusal.empty()) {
+                return failAfterWriteBack(s.input, refusal);
+            }
+            written.antenna = true;
+        }
+        if (s.gain_mode.changed()) {
+            if (const std::string refusal = applyAgcLocked(s.gain_mode.value); !refusal.empty()) {
+                return failAfterWriteBack(s.gain_mode, refusal);
+            }
+            written.gainMode = true;
+            if (std::ranges::any_of(s.gain_mode.value, [](bool on) { return !on; })) {
+                // The overall gain, then every element the loop was holding.
+                applyGainReleaseLocked(s.gains.value, s.gain_elements.value);
+                written.gain = true;
+            }
+        }
+        if (s.gains.changed() && !s.gains->empty()) {
+            std::vector<double> bounded = boundedGains(_openTruth, s.gains.value);
+            written.gain                = true; // ahead of the writes: one refused on a later channel leaves the earlier ones to write back
+            if (const std::string refusal = applyGainLocked(bounded); !refusal.empty()) {
+                return failAfterWriteBack(s.gains, refusal);
+            }
+            s.gains = std::move(bounded);
+        }
+        if (s.gain_elements.changed()) {
+            gr::property_map bounded = boundedElementGains(_openTruth, s.gain_elements.value, "uhd::Source");
+            written.elements         = true; // as for the overall gain
+            if (const std::string refusal = applyElementGainsLocked(bounded); !refusal.empty()) {
+                return failAfterWriteBack(s.gain_elements, refusal);
+            }
+            s.gain_elements = std::move(bounded);
+        }
+        if (written.gain || written.elements) {
+            // Each gain write moves the other setting's device value; both state the device.
+            if (const std::optional<GainsHeld> held = gainsHeldLocked(s.gain_elements.value); held.has_value()) {
+                if (!s.gains->empty()) {
+                    s.gains = held->overall;
+                }
+                s.gain_elements = held->elements;
+            }
+        }
+        if (s.bandwidth.changed()) {
+            if (const std::string refusal = applyBandwidthSettingLocked(s.bandwidth.value); !refusal.empty()) {
+                return failAfterWriteBack(s.bandwidth, refusal);
+            }
+            written.bandwidth = true;
+        }
+        if (s.dc_offset_correction.changed() || s.iq_balance_correction.changed()) {
+            if (const std::string refusal = applyCorrectionsLocked(s.dc_offset_correction.value, s.iq_balance_correction.value, s.dc_offset_correction.changed(), s.iq_balance_correction.changed()); !refusal.empty()) {
+                return s.dc_offset_correction.changed() ? failAfterWriteBack(s.dc_offset_correction, refusal) : failAfterWriteBack(s.iq_balance_correction, refusal);
+            }
+            written.corrections = true;
+        }
+        if (s.device_time.changed()) {
+            _deviceTime.store(s.device_time.value, std::memory_order_release);
+            if (s.device_time && _usrp != nullptr) {
+                setDeviceTimeLocked();
+            }
+        }
+        return true;
+    }
+
+    // ---- device-specific appliers ------------------------------------------------------
+
+    /*| contract: tune where the settings given say, under _ctrlMutex, and answer why the start
+            fails, or an empty string. A tune the coverage or the device refuses fails the
+            start, as the sink's does. Called by start() alone, before the consumer thread
+            applies any setting.
         verified-by: controls.uhd-a-start-fails-on-a-refused-tune
     */
-    std::string applyFrequency() {
-        if (frequency->empty()) {
+    std::string applyFrequencyLocked(const Settings& cfg) {
+        if (cfg.frequency->empty()) {
             return {};
         }
-        std::lock_guard lock(_ctrlMutex);
-        if (_usrp == nullptr) {
-            return {}; // teardown resets the handle under this mutex
+        if (tuneWithOffsetLocked(cfg.frequency.value, cfg.frequency_correction, cfg.lo_offset.value) == TuneOutcome::Refused) {
+            return std::format("{} ({}, LO offset {})", text::callFailed("set_rx_freq"), hertzList(cfg.frequency.value), hertzList(cfg.lo_offset.value));
         }
-        const double request = frequency->front();
-        if (tuneWithOffsetLocked(request, frequency_correction, lo_offset, true) == TuneOutcome::Refused) {
-            frequency = std::vector<double>{request}; // the next start asks for the request again
-            return "uhd: the center frequency was refused";
-        }
-        _requestedFreqHz = request;
-        _ppmApplied      = frequency_correction;
+        takeRequestLocked(cfg.frequency.value, cfg.frequency_correction);
         return {};
     }
 
     /*| contract: tune to the request given, under the correction given and the LO offset in
-            force, and answer true where the tuner took the write. With forwardSetting the
-            frequency the tuner holds goes into the frequency setting. Called with _ctrlMutex
-            held. A block holding no handle writes nothing.
-        why: forwardSetting is true only on the thread that drains the settings, which owns
-            the setting. A control written from a caller's thread and a retune on the control
-            thread pass false, and pass the request and the correction as copies.
+            force, and answer true where the tuner took the write. Called with _ctrlMutex held.
+            A block holding no handle writes nothing.
         trap: an LO offset of zero tunes without one. An offset of zero would pin the RF
             frontend at the center, and a request without one lets UHD place the frontend.
         frame: the correction scales the center and not the offset. The digital mixer that
             takes the offset runs on the clock the same reference sets. The offset therefore
             moves with the frontend and the net center lands on the request.
     */
-    bool tuneLocked(double requested, double ppm, bool forwardSetting) {
-        const auto f = tuneFrequencyFor(requested, ppm, _freqRanges, _loOffsetHz, _openTruth.frontendRanges);
-        if (!f) {
-            std::fprintf(stderr, "[uhd::Source] %.0f Hz with an LO offset of %.0f Hz puts the tuner outside this radio's coverage; it stays where it is\n", requested, _loOffsetHz);
-            if (forwardSetting) {
-                frequency = std::vector<double>{_appliedFreqHz};
-            }
+    bool tuneLocked(std::span<const double> requested, double ppm) {
+        if (requested.empty()) {
             return false;
         }
-        bool moved = false;
-        if (writeNeeded(_freqWrittenHz, *f) || writeNeeded(_loOffsetWrittenHz, _loOffsetHz)) {
+        std::vector<double> each;
+        for (std::size_t i = 0UZ; i < std::max<std::size_t>(_channels.size(), 1UZ); ++i) {
+            const auto f = tuneFrequencyFor(entryFor(requested, i), ppm, _freqRanges, offsetAtLocked(i), _openTruth.frontendRanges);
+            if (!f) {
+                std::fprintf(stderr, "[uhd::Source] %.0f Hz with an LO offset of %.0f Hz puts the tuner outside this radio's coverage; it stays where it is\n", entryFor(requested, i), offsetAtLocked(i));
+                return false;
+            }
+            each.push_back(*f);
+        }
+        const std::vector<double> others(each.begin() + 1, each.end());
+        bool                      moved = false;
+        if (writeNeeded(_freqWrittenHz, each.front()) || _loOffsetWrittenHz != offsetsInForceLocked() || _freqWrittenOthersHz != others) {
             if (_usrp == nullptr) {
                 return false; // teardown resets the handle under this mutex
             }
             try {
-                const auto request = _loOffsetHz == 0.0 ? ::uhd::tune_request_t(*f) : ::uhd::tune_request_t(*f, _loOffsetHz);
-                ::uhd::tune_result_t result;
-                for (const std::size_t ch : _channels) {
-                    const auto tuned = _usrp->set_rx_freq(request, ch);
-                    if (ch == _channels.front()) {
-                        result = tuned;
+                std::vector<double> rfHz; // the RF frequency each channel's tune reached
+                for (std::size_t i = 0UZ; i < _channels.size(); ++i) {
+                    const double offset  = offsetAtLocked(i);
+                    const auto   request = offset == 0.0 ? ::uhd::tune_request_t(each[i]) : ::uhd::tune_request_t(each[i], offset);
+                    rfHz.push_back(_usrp->set_rx_freq(request, _channels[i]).actual_rf_freq);
+                }
+                _tunedRfHz           = rfHz.empty() ? 0.0 : rfHz.front();
+                _freqWrittenHz       = each.front();
+                _freqWrittenOthersHz = others;
+                _loOffsetWrittenHz   = offsetsInForceLocked();
+                _appliedOthersHz.clear();
+                _loOffsetHeldHz.clear();
+                for (std::size_t i = 0UZ; i < _channels.size(); ++i) {
+                    const double centerHz = _usrp->get_rx_freq(_channels[i]);
+                    _loOffsetHeldHz.push_back(rfHz[i] - centerHz);
+                    if (i == 0UZ) {
+                        _appliedFreqHz = tunedFrequencyFrom(centerHz, ppm);
+                    } else {
+                        _appliedOthersHz.push_back(tunedFrequencyFrom(centerHz, ppm));
                     }
                 }
-                _tunedRfHz         = result.actual_rf_freq;
-                _freqWrittenHz     = *f;
-                _loOffsetWrittenHz = _loOffsetHz;
-                _appliedFreqHz     = tunedFrequencyFrom(_usrp->get_rx_freq(_channels.front()), ppm);
-                moved              = true;
+                _frequencyInForceHz.store(_appliedFreqHz, std::memory_order_release);
+                _secondFrequencyInForceHz.store(_appliedOthersHz.empty() ? std::numeric_limits<double>::quiet_NaN() : _appliedOthersHz.front(), std::memory_order_release);
+                moved = true;
             } catch (const std::exception& e) {
-                std::fprintf(stderr, "[uhd::Source] set_rx_freq(%.0f) failed: %s (continuing)\n", *f, e.what());
+                std::fprintf(stderr, "[uhd::Source] set_rx_freq(%.0f) failed: %s (continuing)\n", each.front(), e.what());
             }
         }
-        if (forwardSetting) {
-            frequency = std::vector<double>{_appliedFreqHz};
-        }
         return moved;
+    }
+
+    /*| contract: the frequency each listed channel holds, in the order of the channels
+            setting, as frequency states it. Called with _ctrlMutex held.
+    */
+    std::vector<double> heldEachLocked() const {
+        std::vector<double> held{_appliedFreqHz};
+        held.insert(held.end(), _appliedOthersHz.begin(), _appliedOthersHz.end());
+        return held;
+    }
+
+    /*| contract: make the request given the one a later clock move retunes from. Called with
+            _ctrlMutex held.
+    */
+    void takeRequestLocked(std::span<const double> requested, double ppm) {
+        _requestedFreqHz = requested.front();
+        _requestedOthersHz.clear();
+        for (std::size_t i = 1UZ; i < _channels.size(); ++i) {
+            _requestedOthersHz.push_back(entryFor(requested, i));
+        }
+        _ppmApplied = ppm;
+    }
+
+    // The frequencies of a list as a message names them.
+    static std::string hertzList(std::span<const double> hz) {
+        std::string text;
+        for (const double f : hz) {
+            text += std::format("{}{:.0f} Hz", text.empty() ? "" : ", ", f);
+        }
+        return text;
     }
 
     // What a tune under an LO offset did: refused it, found it in force, or moved the tuner.
@@ -2001,20 +2474,27 @@ environment.)">;
             refused and leaves the previous offset in force: the coverage refused the frontend
             the offset moves, or the device refused the write or holds no handle to take it.
             A tune that moved the tuner sets the filter for the offset, as
-            filterFollowsOffsetLocked states. forwardSetting is as tuneLocked states. Called
-            with _ctrlMutex held.
-        verified-by: controls.uhd-a-changed-lo-offset-retunes
+            filterFollowsOffsetLocked states. Called with _ctrlMutex held.
     */
-    TuneOutcome tuneWithOffsetLocked(double requested, double ppm, double offsetHz, bool forwardSetting) {
-        const double previous = _loOffsetHz;
-        _loOffsetHz           = boundedLoOffsetHz(offsetHz, _rateActualHz);
-        if (tuneLocked(requested, ppm, forwardSetting)) {
+    TuneOutcome tuneWithOffsetLocked(std::span<const double> requested, double ppm, std::span<const double> offsetHz) {
+        const std::vector<double> previous = _loOffsetHz;
+        if (!offsetHz.empty()) { // an empty list keeps the offsets in force
+            _loOffsetHz.clear();
+            for (std::size_t i = 0UZ; i < std::max<std::size_t>(_channels.size(), 1UZ); ++i) {
+                _loOffsetHz.push_back(boundedLoOffsetHz(entryFor(offsetHz, i), _rateActualHz));
+            }
+        }
+        if (tuneLocked(requested, ppm)) {
             filterFollowsOffsetLocked();
             publishSurfaceLocked();
             return TuneOutcome::Moved;
         }
-        const auto f = tuneFrequencyFor(requested, ppm, _freqRanges, _loOffsetHz, _openTruth.frontendRanges);
-        if (f.has_value() && _freqWrittenHz == f && _loOffsetWrittenHz == _loOffsetHz) {
+        bool held = !requested.empty() && _loOffsetWrittenHz == offsetsInForceLocked();
+        for (std::size_t i = 0UZ; held && i < std::max<std::size_t>(_channels.size(), 1UZ); ++i) {
+            const auto f = tuneFrequencyFor(entryFor(requested, i), ppm, _freqRanges, offsetAtLocked(i), _openTruth.frontendRanges);
+            held         = f.has_value() && (i == 0UZ ? _freqWrittenHz == f : i - 1UZ < _freqWrittenOthersHz.size() && _freqWrittenOthersHz[i - 1UZ] == *f);
+        }
+        if (held) {
             return TuneOutcome::Held;
         }
         _loOffsetHz = previous;
@@ -2031,26 +2511,52 @@ environment.)">;
         if (!_filterFollowsRate) {
             return;
         }
-        const auto before = _bwWrittenHz;
-        applyBandwidthLocked(offsetBandwidthFor(_rateActualHz, _loOffsetHz, _bwMinHz, _bwMaxHz));
-        if (_bwWrittenHz != before) {
+        if (applyBandwidthLocked(filterWidthsLocked(_bwAskedHz))) {
             refreshFreqRanges(); // the coverage moves with the filter
         }
+    }
+
+    // The LO offset in force on the channel at place i, zero before any tune. Called with _ctrlMutex held.
+    double offsetAtLocked(std::size_t i) const { return _loOffsetHz.empty() ? 0.0 : entryFor(_loOffsetHz, i); }
+
+    // The LO offset in force on each listed channel, at least one entry. Called with _ctrlMutex held.
+    std::vector<double> offsetsInForceLocked() const {
+        std::vector<double> each;
+        for (std::size_t i = 0UZ; i < std::max<std::size_t>(_channels.size(), 1UZ); ++i) {
+            each.push_back(offsetAtLocked(i));
+        }
+        return each;
+    }
+
+    /*| contract: the width each listed channel's filter takes for the bandwidth entries asked:
+            the entry where it is above zero, and where it is zero the width offsetBandwidthFor
+            states for the rate and that channel's LO offset in force. Called with _ctrlMutex
+            held.
+    */
+    std::vector<double> filterWidthsLocked(std::span<const double> asked) const {
+        std::vector<double> widths;
+        for (std::size_t i = 0UZ; i < std::max<std::size_t>(_channels.size(), 1UZ); ++i) {
+            const double hz = asked.empty() ? 0.0 : entryFor(asked, i);
+            widths.push_back(hz > 0.0 ? hz : offsetBandwidthFor(_rateActualHz, offsetAtLocked(i), _bwMinHz, _bwMaxHz));
+        }
+        return widths;
     }
 
     /*| contract: tune on the control thread to the request given, under the correction given
             and the lo_offset setting given, and hand the consumer thread the frequency the
             tuner holds afterwards and the device clock read once the tune returned. request
-            numbers the frequency request. The consumer thread writes the setting back from the
-            newest one alone. The request and the correction a control path retunes from move
-            only where the tune was not refused.
+            numbers the frequency request. For the newest request this thread states the
+            frequency and the LO offset the tuner holds, as stateTuneLocked() says. The request
+            and the correction a later clock move retunes from move only where the tune was not
+            refused.
         frame: a request the coverage refuses moves nothing and hands back the frequency in
-            force, which the setting returns to. A tune made while a device-clock set is in
+            force, which current_frequency then states with the refusal. A tune made while a device-clock set is in
             flight carries no clock reading, because the stamps that follow may belong to
             either clock, and its tag goes on the next block.
         verified-by: controls.uhd-a-refused-retune-keeps-the-held-request
+        verified-by: controls.uhd-a-refused-retune-states-the-offset-in-force
     */
-    void retune(std::uint64_t request, double want, double ppm, double offsetHz) {
+    void retune(std::uint64_t request, const std::vector<double>& want, double ppm, const std::vector<double>& offsetHz) {
         _retunesOpen.fetch_add(1, std::memory_order_acq_rel);
         TuneResult result;
         result.request = request;
@@ -2060,13 +2566,17 @@ environment.)">;
                 _retunesOpen.fetch_sub(1, std::memory_order_acq_rel);
                 return; // teardown resets the handle under this mutex
             }
-            const TuneOutcome outcome = tuneWithOffsetLocked(want, ppm, offsetHz, false);
+            const TuneOutcome outcome = tuneWithOffsetLocked(want, ppm, offsetHz);
             if (outcome != TuneOutcome::Refused) {
-                _requestedFreqHz = want;
-                _ppmApplied      = ppm;
+                takeRequestLocked(want, ppm);
             }
-            const bool moved = outcome == TuneOutcome::Moved;
-            result.heldHz    = _appliedFreqHz;
+            if (request == _tuneRequests.load(std::memory_order_acquire)) {
+                const std::string why = outcome == TuneOutcome::Refused ? std::format("{} ({}, LO offset {})", text::callFailed("set_rx_freq"), hertzList(want), hertzList(offsetHz)) : std::string{};
+                stateTuneLocked(want, offsetHz, why);
+            }
+            const bool moved     = outcome == TuneOutcome::Moved;
+            result.heldHz        = _appliedFreqHz;
+            result.heldSecondHz  = _appliedOthersHz.empty() ? std::numeric_limits<double>::quiet_NaN() : _appliedOthersHz.front();
             if (moved && !_clockSetPending.load(std::memory_order_acquire)) {
                 try {
                     result.after = _usrp->get_time_now(0);
@@ -2081,28 +2591,37 @@ environment.)">;
         _tuneResultsPosted.fetch_add(1, std::memory_order_acq_rel);
     }
 
-    // The shared filter write on this block's device. Called with _ctrlMutex held and a live
-    // device.
-    void applyBandwidthLocked(double hz) {
-        applyBandwidth(*_usrp, Direction::Receive, hz, _bwWrittenHz, _bwCurHz, "uhd::Source", _channels);
-        publishSurfaceLocked();
-    }
-
-    /*| contract: answer a MASTER_CLOCK write, in Hz, while the device is up. A write of the
-            clock the run holds answers true and writes nothing: zero where master_clock_rate
-            asked for UHD's choice, or a clock within a hertz of the clock the device runs. Any
-            other value is refused, with the setting named on standard error. Called with
-            _ctrlMutex held.
-        why: every reachable rate is the clock over a decimation, so a clock written under a
-            running stream moves the rate of every block on the device.
-        verified-by: controls.uhd-a-replay-of-the-clock-in-force-writes-nothing
+    /*| contract: write the filter of each listed channel, widths[i] to channel i, each width
+            a channel already holds by the last write left out, and read back what each
+            channel holds into _bwEachHz, the first into _bwCurHz. It answers whether any
+            write was made. Called with _ctrlMutex held and a live device.
+        trap: on a B210 UHD's AD936x driver sets one filter for both chains, so a later
+            channel's write moves the earlier one's. Every channel is read back after the
+            last write, and where the widths differ no channel's write is taken as held.
     */
-    bool masterClockWriteLocked(double hz) const {
-        if (hz <= 0.0 ? !(_heldForRun.has_value() && _heldForRun->masterClockHz > 0.0) : std::abs(hz - _openTruth.mclkHz) <= kRunValueToleranceHz) {
-            return true;
+    bool applyBandwidthLocked(std::span<const double> widths) {
+        _bwWrittenHz.resize(_channels.size());
+        _bwEachHz.resize(_channels.size(), 0.0);
+        bool wrote = false;
+        for (std::size_t i = 0UZ; i < _channels.size(); ++i) {
+            const std::optional<double> before = _bwWrittenHz[i];
+            applyBandwidth(*_usrp, Direction::Receive, entryFor(widths, i), _bwWrittenHz[i], _bwEachHz[i], "uhd::Source", std::span<const std::size_t>(&_channels[i], 1UZ));
+            wrote = wrote || _bwWrittenHz[i] != before;
         }
-        std::fprintf(stderr, "[uhd::Source] master_clock_rate is fixed while the block runs and keeps the %.0f Hz clock; a write applies while the block is stopped\n", _openTruth.mclkHz);
-        return false;
+        if (wrote && _channels.size() > 1UZ) {
+            for (std::size_t i = 0UZ; i < _channels.size(); ++i) {
+                try {
+                    _bwEachHz[i] = _usrp->get_rx_bandwidth(_channels[i]);
+                } catch (const std::exception&) { // the width read at its own write stands
+                }
+            }
+            if (std::ranges::adjacent_find(widths, std::ranges::not_equal_to{}) != widths.end()) {
+                std::ranges::fill(_bwWrittenHz, std::nullopt);
+            }
+        }
+        _bwCurHz = _bwEachHz.empty() ? 0.0 : _bwEachHz.front();
+        publishSurfaceLocked();
+        return wrote;
     }
 
     /*| contract: compare what the device runs, once the streamer exists, with what this block
@@ -2112,13 +2631,13 @@ environment.)">;
         verified-by: uhd.device-settings-across-two-blocks
     */
     std::string runCheckLocked(double askedRateHz) {
-        const RunValues asked{.clockSource = clock_source.value, .timeSource = time_source.value, .masterClockHz = master_clock_rate.value, .rateHz = askedRateHz};
+        const RunValues asked{.clockSource = settings.clock_source.value, .timeSource = settings.time_source.value, .masterClockHz = settings.master_clock_rate.value, .rateHz = askedRateHz};
         const RunValues running = runValuesOf(*_usrp, Direction::Receive, _channels.front());
         if (running.masterClockHz > 0.0) {
             _openTruth.mclkHz = running.masterClockHz;
             publishSurfaceLocked();
         }
-        std::string conflict = runConflict(asked, running, _joined, Direction::Receive);
+        std::string conflict = runConflict(asked, running, _joined);
         if (const std::string line = automaticInForceLine(asked, running, "uhd::Source"); conflict.empty() && !line.empty()) {
             std::fprintf(stderr, "%s\n", line.c_str());
         }
@@ -2154,17 +2673,24 @@ environment.)">;
     void rewriteAfterClockMoveLocked() {
         if (_requestedFreqHz > 0.0) {
             _freqWrittenHz.reset();
-            std::ignore = tuneLocked(_requestedFreqHz, _ppmApplied, true);
+            std::vector<double> requested{_requestedFreqHz};
+            requested.insert(requested.end(), _requestedOthersHz.begin(), _requestedOthersHz.end());
+            std::ignore = tuneLocked(requested, _ppmApplied);
         }
-        if (_bwWrittenHz.has_value()) {
-            const double width = *_bwWrittenHz;
-            _bwWrittenHz.reset();
-            applyBandwidthLocked(width);
+        if (std::ranges::any_of(_bwWrittenHz, [](const std::optional<double>& w) { return w.has_value(); })) {
+            std::vector<double> widths;
+            for (std::size_t i = 0UZ; i < _bwWrittenHz.size(); ++i) {
+                widths.push_back(_bwWrittenHz[i].value_or(_bwEachHz[i]));
+            }
+            std::ranges::fill(_bwWrittenHz, std::nullopt);
+            std::ignore = applyBandwidthLocked(widths);
         }
-        if (_agcWritten.value_or(false)) {
+        if (_agcWritten.has_value() && std::ranges::any_of(*_agcWritten, [](bool on) { return on; })) {
             try {
-                for (const std::size_t ch : _channels) {
-                    _usrp->set_rx_agc(true, ch);
+                for (std::size_t i = 0UZ; i < _channels.size(); ++i) {
+                    if (flagFor(*_agcWritten, i)) {
+                        _usrp->set_rx_agc(true, _channels[i]);
+                    }
                 }
             } catch (const std::exception& e) {
                 std::fprintf(stderr, "[uhd::Source] set_rx_agc after the clock move: %s (continuing)\n", e.what());
@@ -2316,10 +2842,19 @@ environment.)">;
         }
     }
 
-    // The shared coverage re-read on this block's device. Called with _ctrlMutex held.
+    /*| contract: the shared coverage re-read on this block's device. On a running block the
+            coverage the check tests follows it; the text follows at the next start. Called with _ctrlMutex held.
+        why: a filter write moves the coverage some frontends state.
+    */
     void refreshFreqRanges() {
         if (_usrp != nullptr) {
             capture::uhd::refreshFreqRanges(*_usrp, Direction::Receive, _freqRanges, "uhd::Source", _channels.front());
+            if (_deviceUp.load(std::memory_order_acquire)) {
+                std::lock_guard probed(_probedMutex);
+                if (_probed.probed) {
+                    _probed.coverage = statedFrequencyRanges(_probed.truth, _freqRanges);
+                }
+            }
         }
     }
 
@@ -2373,7 +2908,6 @@ environment.)">;
         DrainEnd    end     = DrainEnd::Empty;
         double      seconds = 0.0; // from the stop to the end of the drain
     };
-    DrainResult _lastDrain; // guarded by _drainMutex
 
     /*| contract: receive through recv until the stream's end-of-burst marker, a receive that
             finds nothing, or limitS on now's clock, whichever comes first, and answer the
@@ -2408,20 +2942,10 @@ environment.)">;
         return out;
     }
 
-    /*| contract: the last drain of a stopped stream this block made, at a
-            teardown, and a default result before the first. A diagnostic.
-        verified-by: uhd.a-drain-at-the-top-rate-ends-by-duration
-    */
-    DrainResult lastDrain() const {
-        std::lock_guard lock(_drainMutex);
-        return _lastDrain;
-    }
-
     /*| contract: stop the device stream and drain it through drainStopped into the drain's
             buffer. Answers the samples taken. Called by the teardown after it has joined the
             consumer thread, which leaves it the one thread that may call recv.
         why: the device quiesces before the streamer goes.
-        verified-by: uhd.a-drain-at-the-top-rate-ends-by-duration
     */
     DrainResult stopAndDrainStream() {
         DrainResult out;
@@ -2438,8 +2962,6 @@ environment.)">;
             std::fprintf(stderr, "[uhd::Source] draining the transport: %s (continuing)\n", e.what());
             out.end = DrainEnd::Failed;
         }
-        std::lock_guard lock(_drainMutex);
-        _lastDrain = out;
         return out;
     }
 
@@ -2497,7 +3019,7 @@ environment.)">;
             autoClockRefusal states. Answers why a write was refused, or an empty string.
     */
     std::string applyRateLocked() {
-        const double asked = sample_rate.value;
+        const double asked = settings.sample_rate.value;
         std::string  refusal;
         applyRateWith([this, asked, &refusal](double hz) {
             RateWrite written = writeRate(*_usrp, Direction::Receive, hz, "uhd::Source", _channels,
@@ -2509,31 +3031,25 @@ environment.)">;
     }
 
     /*| contract: the rate applier with the device's rate write passed in as write, which answers
-            what the write left on the device. The caller holds _ctrlMutex.
+            what the write left on the device. The caller holds _ctrlMutex. The rate the device
+            holds afterwards, read back whether or not the write went through, is the rate in
+            force, which start() publishes where it differs from the request.
         verified-by: sink.uhd-a-start-configures-the-rate-first
     */
     template <typename WriteRate>
     void applyRateWith(WriteRate&& write) {
-        const auto want = rateToWrite(static_cast<double>(sample_rate.value));
+        const auto want = rateToWrite(static_cast<double>(settings.sample_rate.value));
         if (!writeNeeded(_rateWrittenHz, want)) {
-            if (_rateActualHz > 0.0) {
-                sample_rate = _rateActualHz; // the rate in force, not the request the replay carried
-            }
             return;
         }
-        /*| invariant: the setting states the rate the device holds afterwards, read back from
-                it whether or not the write went through.
-        */
         const RateWrite written = write(want);
         if (rateWriteSettled(written)) {
             _rateWrittenHz = want;
         }
         if (written.heldHz > 0.0) {
             _rateActualHz = written.heldHz;
+            _rateInForceHz.store(written.heldHz, std::memory_order_release);
             publishSurfaceLocked();
-            if (std::abs(written.heldHz - static_cast<double>(sample_rate.value)) > 0.5) {
-                sample_rate = written.heldHz;
-            }
         }
         /*| invariant: the analog filter tracks the rate: UHD coerces a bandwidth to the nearest
                 valid value, so this asks for fs itself, clamped into the range the frontend
@@ -2543,112 +3059,163 @@ environment.)">;
                 re-derives it.
         */
         if (filterFollowsRate(written, _bwMinHz, _bwMaxHz)) {
-            applyBandwidthLocked(offsetBandwidthFor(_rateActualHz, boundedLoOffsetHz(lo_offset, _rateActualHz), _bwMinHz, _bwMaxHz));
+            // Before the first tune, the offsets the settings ask stand for the ones in force.
+            if (_loOffsetHz.empty()) {
+                for (std::size_t i = 0UZ; i < std::max<std::size_t>(_channels.size(), 1UZ) && !settings.lo_offset->empty(); ++i) {
+                    _loOffsetHz.push_back(boundedLoOffsetHz(entryFor(settings.lo_offset.value, i), _rateActualHz));
+                }
+            }
+            std::ignore        = applyBandwidthLocked(filterWidthsLocked(_bwAskedHz));
             _filterFollowsRate = true;
         }
         refreshFreqRanges();
     }
 
-    /*| contract: bound the overall gain by the range the open device states, write a gain the
-            bound moved back into rx_gains, as a refused center is written back into frequency,
-            and write the bounded gain to the device. The setting then states the gain the
-            device takes, while the automatic loop holds the gain path as well. Called by
-            start() alone, before the consumer thread drains any setting.
+    /*| contract: the element gains a per-channel map asks for, each entry of each list bounded
+            by the range its element states on the unit truth describes. An entry that holds no number, or that names no element
+            of the unit, is kept as it stands: the check refuses it.
+        verified-by: controls.uhd-an-element-gain-is-written-through-its-setting
+    */
+    static gr::property_map boundedElementGains(const DeviceTruth& t, const gr::property_map& asked, std::string_view blockTag) {
+        gr::property_map bounded = asked;
+        for (auto& [element, value] : bounded) {
+            if (std::optional<std::vector<double>> list = numbersIn(value); list.has_value() && gainElementNamed(t, std::string(element), blockTag)) {
+                for (double& dB : *list) {
+                    dB = boundedGainFor(t, std::string(element), dB, blockTag);
+                }
+                value = std::move(*list);
+            }
+        }
+        return bounded;
+    }
+
+    /*| contract: the overall gains a list asks for, one per listed channel, each bounded by the
+            overall range truth states.
+    */
+    static std::vector<double> boundedGains(const DeviceTruth& t, std::span<const double> asked) {
+        std::vector<double> bounded;
+        for (const double dB : asked) {
+            bounded.push_back(boundedGainFor(t, "", dB, "uhd::Source"));
+        }
+        return bounded;
+    }
+
+    /*| contract: write the overall gains, already bounded, each to its listed channel as
+            writeOverallGains does, and answer the refusal, or an empty string. Gains in force
+            are not written again, and nothing is written while the automatic loop holds the
+            gain path. An element write leaves no overall gain in force, so the same overall
+            gain asked after one is written again.
         verified-by: controls.uhd-a-bounded-gain-is-written-back
+        verified-by: controls.uhd-an-element-write-leaves-the-overall-gain-to-be-written
     */
-    void applyGain() {
-        if (!rx_gains->empty()) {
-            applyGainOf(boundGainSetting());
+    std::string applyGainLocked(std::span<const double> wants) {
+        if (wants.empty() || _usrp == nullptr) {
+            return {};
         }
-    }
-
-    /*| contract: the overall gain rx_gains asks for, bounded by the range the open device
-            states, with a gain the bound moved written back into rx_gains. Called on the thread
-            that drains the settings, or by start() before that thread runs: the setting is the
-            block's, and the control thread takes the bounded value rather than the setting.
-        why: the gain range is read without the control mutex, which a retune on the control
-            thread holds for the whole of its device call. start() writes the range before the
-            consumer thread exists and the teardown clears it after the join, so no write
-            overlaps this read.
-        verified-by: controls.uhd-the-drain-writes-the-bounded-gain-back
-    */
-    double boundGainSetting() {
-        const double want = boundedGainFor(_openTruth, "", rx_gains->front(), "uhd::Source");
-        if (!(want == rx_gains->front())) {
-            rx_gains = std::vector<double>{want};
+        std::vector<double> each;
+        for (std::size_t i = 0UZ; i < std::max<std::size_t>(_channels.size(), 1UZ); ++i) {
+            each.push_back(entryFor(wants, i));
         }
-        return want;
-    }
-
-    // The overall gain applier, from the gain the settings drain bounded.
-    void applyGainOf(double want) {
-        std::lock_guard lock(_ctrlMutex);
-        if (_usrp == nullptr) {
-            return; // teardown resets the handle under this mutex
+        if (!agcAnyLocked()) {
+            return writeOverallGains(*_usrp, Direction::Receive, _channels, each, _gainsWritten);
         }
-        if (_agcOn) {
-            return;
-        }
-        /*| trap: an element a caller moved through setElementGain outlives a replay of the
-                same overall gain, because the replay is skipped. That is the order the AGC
-                release states as well: the more specific value is the one the device ends on.
-        */
-        if (!writeNeeded(_gainWrittenDb, want)) {
-            return;
-        }
-        try {
-            for (const std::size_t ch : _channels) {
-                _usrp->set_rx_gain(want, ch); // overall gain, UHD distributes
-            }
-            _gainWrittenDb = want;
-        } catch (const std::exception& e) {
-            std::fprintf(stderr, "[uhd::Source] set_rx_gain(%.1f) failed: %s (continuing)\n", want, e.what());
-        }
-    }
-
-    // Keep one value per gain element, the newest. Called with _ctrlMutex held.
-    void holdElementGain(const std::string& element, double dB) {
-        for (auto& [name, value] : _heldGains) {
-            if (name == element) {
-                value = dB;
-                return;
+        // The loop holds some channels' gain: write the others one by one.
+        _gainsWritten.forget();
+        for (std::size_t i = 0UZ; i < _channels.size(); ++i) {
+            GainsWritten one;
+            if (const std::string refusal = agcAtLocked(i) ? std::string{} : writeOverallGains(*_usrp, Direction::Receive, std::span<const std::size_t>(&_channels[i], 1UZ), std::span<const double>(&each[i], 1UZ), one);
+                !refusal.empty()) {
+                return refusal;
             }
         }
-        _heldGains.emplace_back(element, dB);
+        return {};
     }
 
-    // Write what leaving the automatic mode owes the device: the overall gain asked for, where
-    // one was, then the elements a caller moved while the loop held them.
-    void applyGainReleaseOf(std::optional<double> overallDb) {
-        std::lock_guard lock(_ctrlMutex);
-        if (_usrp == nullptr) {
-            return; // teardown resets the handle under this mutex
+    // Whether the automatic loop holds the gain of the channel at place i, or of any. Called with _ctrlMutex held.
+    bool agcAtLocked(std::size_t i) const { return i < _agcOn.size() && _agcOn[i]; }
+    bool agcAnyLocked() const { return std::ranges::any_of(_agcOn, [](bool on) { return on; }); }
+
+    /*| contract: the overall gains and the element gains the device holds after a gain write,
+            as gainsHeldBy reads them, and nothing where the block holds no device, the
+            automatic loop holds the gain path or a read throws. The caller holds _ctrlMutex.
+        verified-by: controls.uhd-both-gain-settings-are-read-after-a-gain-write
+    */
+    std::optional<GainsHeld> gainsHeldLocked(const gr::property_map& elements) {
+        if (_usrp == nullptr || agcAnyLocked() || _channels.empty()) {
+            return std::nullopt;
         }
-        const double overall = overallDb.has_value() ? boundedGainFor(_openTruth, "", *overallDb, "uhd::Source") : 0.0;
-        for (const auto& [element, dB] : agcReleaseWrites(overall, _heldGains, _openTruth.gains)) {
-            if (element.empty() && !overallDb.has_value()) {
+        return gainsHeldEach(*_usrp, Direction::Receive, _channels, _openTruth, elements);
+    }
+
+    /*| contract: write each element gain of a bounded per-channel map to its streaming
+            channel, and answer the refusal, or an empty string. Nothing is written to a
+            channel whose gain path the automatic loop holds; the release writes the map.
+    */
+    std::string applyElementGainsLocked(const gr::property_map& elements) {
+        if (_usrp == nullptr) {
+            return {};
+        }
+        for (std::size_t i = 0UZ; i < _channels.size(); ++i) {
+            if (agcAtLocked(i)) {
                 continue;
             }
-            try {
-                for (const std::size_t ch : _channels) {
+            if (const std::string refusal = writeElementGains(*_usrp, Direction::Receive, std::span<const std::size_t>(&_channels[i], 1UZ), elementGainsAt(elements, i), _gainsWritten); !refusal.empty()) {
+                return refusal;
+            }
+        }
+        return {};
+    }
+
+    /*| contract: the element gains of a map as agcReleaseWrites takes them, the entries that
+            hold a number.
+    */
+    static std::vector<std::pair<std::string, double>> elementGainList(const gr::property_map& elements) {
+        std::vector<std::pair<std::string, double>> list;
+        for (const auto& [element, value] : elements) {
+            if (const std::optional<double> dB = capture::detail::numberIn(value)) {
+                list.emplace_back(std::string(element), *dB);
+            }
+        }
+        return list;
+    }
+
+    /*| contract: write what leaving the automatic mode owes each listed channel whose loop is
+            off: the overall gain asked for, where one was, then the element gains the settings
+            hold for it, each bounded, as agcReleaseWrites orders them. A write the device
+            refuses is a line on standard error. The caller holds _ctrlMutex.
+    */
+    void applyGainReleaseLocked(std::span<const double> overallDb, const gr::property_map& elements) {
+        if (_usrp == nullptr) {
+            return; // teardown resets the handle under this mutex
+        }
+        const std::vector<double> overall = boundedGains(_openTruth, overallDb);
+        const gr::property_map    bounded = boundedElementGains(_openTruth, elements, "uhd::Source");
+        _gainsWritten.forget(); // an element write moves the overall gain, and a refused write leaves it unknown
+        for (std::size_t i = 0UZ; i < _channels.size(); ++i) {
+            if (agcAtLocked(i)) {
+                continue; // the loop still holds this channel
+            }
+            const double first = overall.empty() ? 0.0 : entryFor(overall, i);
+            for (const auto& [element, dB] : agcReleaseWrites(first, elementGainList(elementGainsAt(bounded, i)), _openTruth.gains)) {
+                if (element.empty() && overall.empty()) {
+                    continue;
+                }
+                try {
                     if (element.empty()) {
-                        _usrp->set_rx_gain(dB, ch);
+                        _usrp->set_rx_gain(first, _channels[i]);
                     } else {
-                        _usrp->set_rx_gain(dB, element, ch);
+                        _usrp->set_rx_gain(dB, element, _channels[i]);
                     }
+                } catch (const std::exception& e) {
+                    std::fprintf(stderr, "[uhd::Source] set_rx_gain(%s, %.1f) failed: %s (continuing)\n", element.c_str(), dB, e.what());
                 }
-                if (element.empty()) {
-                    _gainWrittenDb = dB;
-                }
-            } catch (const std::exception& e) {
-                std::fprintf(stderr, "[uhd::Source] set_rx_gain(%s, %.1f) failed: %s (continuing)\n", element.c_str(), dB, e.what());
             }
         }
     }
 
-    /*| contract: put the frontend's automatic gain control into the mode the setting asks
-            for, on a model that has one. On a model without one the mode is logged once per
-            open and nothing is written.
+    /*| contract: put each listed channel's automatic gain control into the mode its entry asks
+            for, and answer the refusal, or an empty string. A frontend that carries no
+            automatic gain control refuses the mode on; off writes nothing there.
         why: the open reads from the frontend's property tree whether it carries an AGC. UHD
             takes the write on a model without one and changes nothing.
         measured: a B205mini carries one and lifts a -72 dBFS signal to -16 dBFS with zero
@@ -2656,87 +3223,120 @@ environment.)">;
             and the gain does not move.
         verified-by: uhd.agc
     */
-    void applyAgc() { applyAgcOf(gain_mode.value); }
-
-    // The automatic gain applier, from the mode the settings drain copied out.
-    void applyAgcOf(bool on) {
-        std::lock_guard lock(_ctrlMutex);
-        if (_usrp == nullptr) {
-            return; // teardown resets the handle under this mutex
+    std::string applyAgcLocked(const std::vector<bool>& modes) {
+        if (_usrp == nullptr || modes.empty()) {
+            return {}; // teardown resets the handle under this mutex
         }
+        std::vector<bool> each;
+        for (std::size_t i = 0UZ; i < _channels.size(); ++i) {
+            each.push_back(flagFor(modes, i));
+        }
+        const bool any = std::ranges::any_of(each, [](bool on) { return on; });
         if (!_agcSupported) {
-            _agcOn = false;
-            if (on && !_agcUnavailableLogged) {
-                _agcUnavailableLogged = true;
-                std::fprintf(stderr, "[uhd::Source] this radio's frontend carries no automatic gain control; the gain stays manual\n");
-            }
-            return;
+            _agcOn.assign(_channels.size(), false);
+            return any ? text::notSupported() : std::string{};
         }
-        if (!writeNeeded(_agcWritten, on)) {
-            return;
+        if (_agcWritten == each) {
+            return {};
         }
         try {
-            for (const std::size_t ch : _channels) {
-                _usrp->set_rx_agc(on, ch);
+            for (std::size_t i = 0UZ; i < _channels.size(); ++i) {
+                _usrp->set_rx_agc(each[i], _channels[i]);
             }
-            _agcOn      = on;
-            _agcWritten = on;
-            if (on) {
+            _agcOn      = each;
+            _agcWritten = each;
+            if (any) {
                 // The loop owns the gain path and moves it, so nothing the block wrote
                 // before is still in force.
-                _gainWrittenDb.reset();
+                _gainsWritten.forget();
             }
         } catch (const std::exception& e) {
-            _agcSupported = false;
-            _agcOn        = false;
-            if (on) {
-                std::fprintf(stderr, "[uhd::Source] set_rx_agc: %s (AGC unavailable)\n", e.what());
+            return text::callFailed("set_rx_agc", e.what());
+        }
+        return {};
+    }
+
+    /*| contract: write the analog filter width each listed channel's entry asks for, inside
+            the range the unit states, and answer the refusal, or an empty string. A channel
+            whose entry is zero follows the rate and its LO offset, as the start sets it; one
+            above zero stops following. A fixed filter refuses a width. The caller holds
+            _ctrlMutex with the device live.
+    */
+    std::string applyBandwidthSettingLocked(std::span<const double> asked) {
+        if (_usrp == nullptr || asked.empty()) {
+            return {};
+        }
+        for (const double hz : asked) {
+            if (hz > 0.0 && !(_bwMaxHz > _bwMinHz)) {
+                return text::notSupported(std::format("fixed at {:.0f} Hz", _bwCurHz));
+            }
+            if (hz > 0.0 && (hz < _bwMinHz || hz > _bwMaxHz)) {
+                return text::zeroOrOutOfRange(hz, _bwMinHz, _bwMaxHz, "Hz");
             }
         }
-    }
-
-    void applyAntenna() {
-        if (!rx_antennae->empty()) {
-            std::ignore = applyAntennasOf(rx_antennae.value);
+        if (!(_bwMaxHz > _bwMinHz)) {
+            return {}; // a fixed filter: every entry is zero, which follows the rate
         }
+        _bwAskedHz.assign(asked.begin(), asked.end());
+        std::ignore = applyBandwidthLocked(filterWidthsLocked(_bwAskedHz));
+        if (std::ranges::any_of(_bwEachHz, [](double hz) { return !(hz > 0.0); })) {
+            return text::callFailed("set_rx_bandwidth");
+        }
+        refreshFreqRanges(); // the coverage moves with the filter
+        return {};
     }
 
-    // The antenna applier for one name, which every streaming channel takes.
-    bool applyAntennaOf(const std::string& want) { return applyAntennasOf(std::vector<std::string>{want}); }
+    /*| contract: write the automatic DC offset and IQ balance corrections asked for, each where
+            writeDc or writeIq says and the frontend carries its enable, each listed channel's
+            entry to that channel. It answers the refusal, or an empty string. A frontend without the enable
+            is written nothing.
+        frame: a model without the enable takes the write, logs a warning and changes nothing.
+        verified-by: uhd.correction-defaults
+    */
+    std::string applyCorrectionsLocked(const std::vector<bool>& dc, const std::vector<bool>& iq, bool writeDc, bool writeIq) {
+        if (_usrp == nullptr) {
+            return {};
+        }
+        try {
+            for (std::size_t i = 0UZ; i < _channels.size(); ++i) {
+                if (writeDc && _openTruth.hasDcOffsetCorr && !dc.empty()) {
+                    _usrp->set_rx_dc_offset(flagFor(dc, i), _channels[i]);
+                }
+                if (writeIq && _openTruth.hasIqBalanceCorr && !iq.empty()) {
+                    _usrp->set_rx_iq_balance(flagFor(iq, i), _channels[i]);
+                }
+            }
+        } catch (const std::exception& e) {
+            return text::callFailed("set_rx_dc_offset or set_rx_iq_balance", e.what());
+        }
+        return {};
+    }
 
-    /*| contract: the antenna applier, from the names the settings drain copied out, placed on
-            the streaming channels by antennaPerChannel. A name outside the list the unit states
-            is refused before any device call, in the words antennaRefusal gives. The first
-            channel's connector, once the device takes it, becomes the one in force on the
-            surface; the caller sends the moved surface to the controls subscribers once this
-            returns.
-        contract: false where a name is refused, by the list or by the device, and true
-            otherwise: the names written, the names already in force, or a block holding no
-            device, which writes nothing. The answer follows setControl's, true for a write
-            the block carries out.
-        contract: a refused name stays in rx_antennae, and the device and the surface keep the
-            connectors they held.
-        verified-by: controls.uhd-refuses-an-antenna-the-unit-does-not-offer
+    /*| contract: the antenna applier, from the names given, placed on the streaming channels by
+            antennaPerChannel. A name outside the list the unit states is refused before any
+            device call, in the words antennaRefusal gives. The first channel's connector, once
+            the device takes it, becomes the one in force on the surface. It answers the refusal,
+            by the list or by the device, or an empty string: the names written, the names in
+            force or no names. The caller holds _ctrlMutex.
+        verified-by: controls.uhd-each-channel-takes-its-own-antenna, for the refusal ahead of a device call
         verified-by: uhd.antenna, for the surface's default following a landed write
         verified-by: uhd.two-channels-follow-their-antennas
     */
-    bool applyAntennasOf(const std::vector<std::string>& names) {
-        std::lock_guard lock(_ctrlMutex);
-        const auto      wants = antennaPerChannel(names, _channels.size());
+    std::string applyAntennasLocked(const std::vector<std::string>& names) {
+        if (names.empty()) {
+            return {};
+        }
+        const auto wants = antennaPerChannel(names, _channels.size());
         for (const std::string& want : wants) {
             if (want.empty()) {
                 continue;
             }
             if (const auto refusal = antennaRefusal(_openTruth.antennas, want); refusal.has_value()) {
-                std::fprintf(stderr, "%s\n", refusal->c_str());
-                return false;
+                return *refusal;
             }
         }
-        if (_usrp == nullptr) {
-            return true; // teardown resets the handle under this mutex
-        }
-        if (!writeNeeded(_antennaWritten, wants)) {
-            return true;
+        if (_usrp == nullptr || !writeNeeded(_antennaWritten, wants)) {
+            return {};
         }
         try {
             for (std::size_t i = 0UZ; i < wants.size(); ++i) {
@@ -2750,13 +3350,183 @@ environment.)">;
             }
             publishSurfaceLocked();
         } catch (const std::exception& e) {
-            std::fprintf(stderr, "[uhd::Source] set_rx_antenna(%s): %s (continuing)\n", names.front().c_str(), e.what());
-            return false;
+            return text::callFailed("set_rx_antenna", e.what());
         }
-        return true;
+        return {};
     }
 
-    // ---- consumer thread: settings drain + recv + hold-and-retry publish -------------
+    /*| contract: refuse what no unit takes and, once an open has probed this block's unit, what
+            that unit does not take: a gain or an element gain that is not a finite number, an
+            element the unit does not name, a frequency_correction that is not finite or past
+            1000 ppm, a negative or non-finite bandwidth, a non-finite lo_offset, a channel list
+            of none or more than two or one that lists a channel twice, a gains or input list
+            that holds entries but not one per listed channel, a wire format the family does
+            not name, and what frontendListsRefusal() refuses. Against the unit read it refuses
+            an element the unit does not name, a connector it does not list, a frequency the
+            coverage at the rate in force does not reach under the LO offset, a width outside
+            the filter range it states or any width on a fixed filter, an automatic gain mode
+            on a frontend without one, and what stoppedOnlyRefusal() refuses, each only where
+            the batch changes that value from _heldSettings; the start tests every value it holds. The
+            unit is the last one an open read, kept past a stop; before the first read and
+            under a device_parameter other than the one it was read under no unit's domain is
+            tested, and any value of the right type is taken.
+        why: a check reads the settings after the batch, and a value set before the read, or
+            for another unit, would otherwise refuse every later batch on any key.
+        frame: the probed domain is the block's, read under _probedMutex, which no device call
+            holds, so the check never waits on a tune.
+        verified-by: controls.uhd-the-check-refuses-what-the-unit-does-not-take,
+            controls.uhd-a-held-value-is-tested-only-where-a-call-changes-it
+    */
+    std::optional<gr::Refused> checkSettings(const Settings& s) const {
+        if (std::ranges::any_of(s.gains.value, [](double dB) { return !std::isfinite(dB); })) {
+            return gr::Refused(s.gains, text::kNotFinite);
+        }
+        if (const auto refusal = elementListsRefusal(s.gain_elements.value, s.channels->size()); refusal.has_value()) {
+            return gr::Refused(s.gain_elements, *refusal);
+        }
+        if (!std::isfinite(s.frequency_correction.value) || std::abs(s.frequency_correction.value) > kMaxCorrectionPpm) {
+            return gr::Refused(s.frequency_correction, text::ppmOutOfRange(s.frequency_correction.value, kMaxCorrectionPpm));
+        }
+        for (const double hz : s.bandwidth.value) {
+            if (!std::isfinite(hz) || hz < 0.0) {
+                return gr::Refused(s.bandwidth, std::isfinite(hz) ? text::outOfRange(std::format("{} Hz", text::number(hz)), "0 or above") : std::string(text::kNotFinite));
+            }
+        }
+        if (std::ranges::any_of(s.lo_offset.value, [](double hz) { return !std::isfinite(hz); })) {
+            return gr::Refused(s.lo_offset, text::kNotFinite);
+        }
+        if (const auto refusal = channelsRefusal(s.channels.value, false, "out2"); refusal.has_value()) {
+            return gr::Refused(s.channels, *refusal);
+        }
+        if (const auto refusal = widestRefusal(s); refusal.has_value()) {
+            return refusal;
+        }
+        if (std::ranges::find(wireFormats(), s.wire_format.value) == wireFormats().end()) {
+            return gr::Refused(s.wire_format, text::invalid("wire format", s.wire_format.value, text::join(wireFormats())));
+        }
+        if (const auto refusal = perChannelRefusal(s.gains->size(), s.channels->size()); refusal.has_value()) {
+            return gr::Refused(s.gains, *refusal);
+        }
+        if (const auto refusal = perChannelRefusal(s.input->size(), s.channels->size()); refusal.has_value()) {
+            return gr::Refused(s.input, *refusal);
+        }
+        if (const auto refusal = perChannelRefusal(s.gain_mode->size(), s.channels->size()); refusal.has_value()) {
+            return gr::Refused(s.gain_mode, *refusal);
+        }
+        std::lock_guard lock(_probedMutex);
+        const bool read = _probed.probed && _probed.deviceParameter == s.device_parameter.value;
+        if (const auto refusal = frontendListsRefusal(s, read); refusal.has_value()) {
+            return refusal;
+        }
+        if (!read) {
+            return std::nullopt; // no unit read, or one read under another device_parameter
+        }
+        const DeviceTruth& t = _probed.truth;
+        if (s.gain_elements.value != _heldSettings.gain_elements.value) {
+            for (const auto& [element, value] : s.gain_elements.value) {
+                if (std::ranges::none_of(t.gains, [&element](const DeviceTruth::GainElement& g) { return std::string_view(g.name) == std::string_view(element); })) {
+                    return gr::Refused(s.gain_elements, text::invalidGainElement(std::string_view(element), gainElementNames(t)));
+                }
+            }
+        }
+        for (const std::string& name : s.input.value != _heldSettings.input.value ? s.input.value : std::vector<std::string>{}) {
+            if (const auto refusal = antennaRefusal(t.antennas, name); refusal.has_value()) {
+                return gr::Refused(s.input, *refusal);
+            }
+        }
+        if (s.gain_mode.value != _heldSettings.gain_mode.value && std::ranges::any_of(s.gain_mode.value, [](bool on) { return on; }) && !t.hasAgc) {
+            return gr::Refused(s.gain_mode, text::notSupported());
+        }
+        for (const double hz : s.bandwidth.value != _heldSettings.bandwidth.value ? s.bandwidth.value : std::vector<double>{}) {
+            if (hz > 0.0 && !(t.bwMaxHz > t.bwMinHz)) {
+                return gr::Refused(s.bandwidth, text::notSupported(std::format("fixed at {:.0f} Hz", t.bwCurHz)));
+            }
+            if (hz > 0.0 && (hz < t.bwMinHz || hz > t.bwMaxHz)) {
+                return gr::Refused(s.bandwidth, text::zeroOrOutOfRange(hz, t.bwMinHz, t.bwMaxHz, "Hz"));
+            }
+        }
+        if (const auto refusal = stoppedOnlyRefusal(s, _heldSettings, _probed.truth, _probed.channels); refusal.has_value()) {
+            return refusal;
+        }
+        if (!_probed.coverage.empty() && (s.frequency.value != _heldSettings.frequency.value || s.lo_offset.value != _heldSettings.lo_offset.value)) {
+            for (std::size_t i = 0UZ; i < s.frequency->size(); ++i) {
+                const double hz     = s.frequency.value[i];
+                const double offset = s.lo_offset->empty() ? 0.0 : boundedLoOffsetHz(entryFor(s.lo_offset.value, i), _probed.rateHz);
+                if (const auto refusal = frontendRefusal(hz, s.frequency_correction.value, offset, _probed.coverage); refusal.has_value()) {
+                    return gr::Refused(s.frequency, *refusal);
+                }
+            }
+        }
+        return std::nullopt;
+    }
+
+    /*| contract: refuse a list of frequency, lo_offset, bandwidth or either correction that does
+            not fit: on a read unit that holds one for the direction, a list the batch changes
+            from _heldSettings that directionListRefusal() refuses; on any other unit, and before a
+            read, one perChannelRefusal() refuses. The caller holds _probedMutex.
+        why: a list set for two channels before the read stays held until a batch changes
+            it, and the start refuses one whose entries differ.
+        verified-by: controls.uhd-a-b2xx-holds-one-filter-and-correction-for-the-direction,
+            controls.uhd-a-b2xx-holds-one-lo-for-the-direction,
+            controls.uhd-a-per-channel-list-holds-one-entry-per-channel
+    */
+    std::optional<gr::Refused> frontendListsRefusal(const Settings& s, bool read) const {
+        if (read && holdsOneFrontendPerDirection(_probed.truth)) {
+            const auto changed = [](const auto& asked, const auto& held) { return asked.value != held.value; };
+            if (const auto refusal = changed(s.frequency, _heldSettings.frequency) ? directionListRefusal(s.frequency.value, _probed.truth) : std::nullopt; refusal.has_value()) {
+                return gr::Refused(s.frequency, *refusal);
+            }
+            if (const auto refusal = changed(s.lo_offset, _heldSettings.lo_offset) ? directionListRefusal(s.lo_offset.value, _probed.truth) : std::nullopt; refusal.has_value()) {
+                return gr::Refused(s.lo_offset, *refusal);
+            }
+            if (const auto refusal = changed(s.bandwidth, _heldSettings.bandwidth) ? directionListRefusal(s.bandwidth.value, _probed.truth) : std::nullopt; refusal.has_value()) {
+                return gr::Refused(s.bandwidth, *refusal);
+            }
+            if (const auto refusal = changed(s.dc_offset_correction, _heldSettings.dc_offset_correction) ? directionListRefusal(s.dc_offset_correction.value, _probed.truth) : std::nullopt; refusal.has_value()) {
+                return gr::Refused(s.dc_offset_correction, *refusal);
+            }
+            if (const auto refusal = changed(s.iq_balance_correction, _heldSettings.iq_balance_correction) ? directionListRefusal(s.iq_balance_correction.value, _probed.truth) : std::nullopt; refusal.has_value()) {
+                return gr::Refused(s.iq_balance_correction, *refusal);
+            }
+            return std::nullopt;
+        }
+        if (const auto refusal = perChannelRefusal(s.frequency->size(), s.channels->size()); refusal.has_value()) {
+            return gr::Refused(s.frequency, *refusal);
+        }
+        if (const auto refusal = perChannelRefusal(s.lo_offset->size(), s.channels->size()); refusal.has_value()) {
+            return gr::Refused(s.lo_offset, *refusal);
+        }
+        if (const auto refusal = perChannelRefusal(s.bandwidth->size(), s.channels->size()); refusal.has_value()) {
+            return gr::Refused(s.bandwidth, *refusal);
+        }
+        if (const auto refusal = perChannelRefusal(s.dc_offset_correction->size(), s.channels->size()); refusal.has_value()) {
+            return gr::Refused(s.dc_offset_correction, *refusal);
+        }
+        if (const auto refusal = perChannelRefusal(s.iq_balance_correction->size(), s.channels->size()); refusal.has_value()) {
+            return gr::Refused(s.iq_balance_correction, *refusal);
+        }
+        return std::nullopt;
+    }
+
+    /*| contract: refuse what no USRP takes, whatever unit the block opens: a frequency that is
+            not a finite number and a time-tag interval outside 0 to description::kTimeTagCeilingS.
+        verified-by: controls.uhd-a-value-inside-its-widest-domain-is-taken-or-refused
+    */
+    static std::optional<gr::Refused> widestRefusal(const Settings& s) {
+        if (std::ranges::any_of(s.frequency.value, [](double hz) { return !std::isfinite(hz); })) {
+            return gr::Refused(s.frequency, text::kNotFinite);
+        }
+        if (const double interval = s.time_tag_interval.value; !(interval >= 0.0 && interval <= description::kTimeTagCeilingS)) {
+            return gr::Refused(s.time_tag_interval, text::outOfRange(interval, 0.0, description::kTimeTagCeilingS, "s"));
+        }
+        return std::nullopt;
+    }
+
+    // The widest correction the check takes, in ppm either way: no reference a USRP carries is
+    // off by more.
+    static constexpr double kMaxCorrectionPpm = 1000.0;
+
+    // ---- consumer thread: settings hook + recv + hold-and-retry publish --------------
 
     /*| contract: where in a block of nSamples the frequency tag of one tune goes: the offset
             of the first sample stamped at or after the clock reading the tune carries, zero
@@ -2790,13 +3560,15 @@ environment.)">;
             moves the graph's progress counter after that.
     */
     template <typename Reservation, typename Second, typename FirstNs>
-    void publishReceived(Reservation& span, Second& second, std::size_t nSamples, FirstNs&& firstNs, std::span<const std::pair<std::size_t, double>> tags) {
+    void publishReceived(Reservation& span, Second& second, std::size_t nSamples, FirstNs&& firstNs, std::span<const FrequencyTag> tags) {
+        _secondTagHz = _secondFrequencyInForceHz.load(std::memory_order_acquire);
         publishBlockHeadTags(*this, firstNs);
         std::size_t at = 0UZ;
-        for (const auto& [offset, hz] : tags) {
-            at          = std::max(at, offset);
-            auto tagMap = out.makeTagMap();
-            gr::tag::put(tagMap, gr::tag::FREQUENCY, hz);
+        for (const FrequencyTag& tag : tags) {
+            at           = std::max(at, tag.offset);
+            _secondTagHz = tag.secondHz;
+            auto tagMap  = out.makeTagMap();
+            gr::tag::put(tagMap, gr::tag::FREQUENCY, tag.hz);
             publishOutputTag(*this, std::move(tagMap), at);
         }
         if (_secondPublished) {
@@ -2807,13 +3579,38 @@ environment.)">;
 
     /*| contract: publish on out2 each tag the shared helpers publish on out, at the same
             offset, while a second channel streams to a reader there. Both writers advance by
-            the same count on every receive, so the offset names the same sample on each.
+            the same count on every receive, so the offset names the same sample on each. A
+            tag carrying gr:frequency carries the second channel's frequency there.
+        verified-by: controls.uhd-out2-states-the-second-channels-frequency
     */
     template <typename TagMap>
     void publishFurtherOutputTag(const TagMap& tagMap, std::size_t offset) {
         if (_secondPublished) {
-            out2.publishTag(TagMap(tagMap), offset);
+            TagMap second(tagMap);
+            if (std::isfinite(_secondTagHz) && second.contains(std::pmr::string(gr::tag::FREQUENCY.key()))) {
+                gr::tag::put(second, gr::tag::FREQUENCY, _secondTagHz);
+            }
+            out2.publishTag(std::move(second), offset);
         }
+    }
+
+    /*| contract: the readings and the sensor sweeps are due once each kReadingsPeriod: the
+            consumer thread publishes the stream's readings and asks the sensor thread for a
+            brief sweep, and for a whole sweep every kWholeSweepEvery of them. It waits on
+            nothing.
+        verified-by: controls.uhd-states-its-readings-as-status
+    */
+    static constexpr std::chrono::milliseconds kReadingsPeriod{1000};
+    static constexpr std::uint64_t             kWholeSweepEvery = 10U;
+
+    void readingsDue(std::chrono::steady_clock::time_point& due, std::uint64_t& sweepsMade) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now < due) {
+            return;
+        }
+        due = now + kReadingsPeriod;
+        publishReadings();
+        _sensorCache.request(++sweepsMade % kWholeSweepEvery == 0U ? SensorSweep::Full : SensorSweep::Brief);
     }
 
     void consumerLoop() {
@@ -2839,9 +3636,37 @@ environment.)">;
         const auto    streamStart         = std::chrono::steady_clock::now();
         std::uint64_t tunesTaken          = 0;
         std::vector<TuneResult>                      tunesOpen;
-        std::vector<std::pair<std::size_t, double>> frequencyTags;
+        std::vector<FrequencyTag>                   frequencyTags;
+        auto          readingsAt          = std::chrono::steady_clock::now() + kReadingsPeriod;
+        std::uint64_t sweepsMade          = 0;
 
         bool published = false; // the pass before released a reservation holding samples
+        /*| frame: an overflow report counts as after a wait while the receives since the wait
+                have taken no more than twice what the transport's frames hold of one channel
+                and one receive more. A transport of unknown depth counts the receive after
+                the wait and the one after it.
+            why: the device buffers samples of its own beyond the host's frames, and UHD
+                states no figure for them. Twice the frames held the report in three runs on
+                one B205mini at 61.44 MS/s.
+            measured: B205mini, 61.44 MS/s, num_recv_frames=301 of 4086 samples (1229886), a 1 s
+                stall: the report came 708547 to 1247899 samples after the last wait in three
+                runs.
+        */
+        const std::uint64_t afterWaitWindow = 2U * recvDepth().framesHeldSamples();
+        bool                afterWait       = false;
+        std::uint64_t       sinceWait       = 0;
+        const auto waitForRoom = [&](std::size_t seen, std::size_t edgeSamples) {
+            const auto t0 = std::chrono::steady_clock::now();
+            awaitProgress(*this, seen, edgeSamples);
+            const auto ns = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+            _edgeWaits.fetch_add(1, std::memory_order_relaxed);
+            _edgeWaitNs.fetch_add(ns, std::memory_order_relaxed);
+            if (ns > _edgeWaitMaxNs.load(std::memory_order_relaxed)) {
+                _edgeWaitMaxNs.store(ns, std::memory_order_relaxed);
+            }
+            afterWait = true;
+            sinceWait = 0;
+        };
 
         while (!_consumer.stopFlag.load(std::memory_order_acquire)) {
             /*| invariant: a writer span hands its samples to the edge when it is released at
@@ -2854,7 +3679,8 @@ environment.)">;
                 this->progress->incrementAndGet();
                 this->progress->notify_all();
             }
-            this->applyChangedSettings(); // settingsChanged() -> UHD control calls run on this thread
+            applyChangedSettingsAndReadings(*this); // applySettings() -> UHD control calls run on this thread
+            readingsDue(readingsAt, sweepsMade);
 
             /*| frame: a receive lands in a reservation on the output edge, and the samples
                     it returns are published from there. While the block is not running, as
@@ -2865,18 +3691,18 @@ environment.)">;
             const bool        publishing = keepGoing();
             const std::size_t room       = publishing ? roomNow() : _recvBuf.size();
             const std::size_t edge       = publishing ? writer.buffer().size() : 2UZ * room;
-            const std::size_t request    = recvRequest(room, edge, frame, static_cast<double>(sample_rate.value));
+            const std::size_t request    = recvRequest(room, edge, frame, rateInForce());
             if (request == 0UZ) {
                 const std::size_t seen = this->progress->value();
                 if (!publishing || roomNow() < frame) {
-                    awaitProgress(*this, seen, edge);
+                    waitForRoom(seen, edge);
                 }
                 continue;
             }
             auto span  = writer.template tryReserve<gr::SpanReleasePolicy::ProcessNone>(publishing ? request : 0UZ);
             auto span2 = writer2.template tryReserve<gr::SpanReleasePolicy::ProcessNone>(publishing && _secondPublished ? request : 0UZ);
             if (publishing && (span.empty() || (_secondPublished && span2.empty()))) {
-                awaitProgress(*this, this->progress->value(), edge);
+                waitForRoom(this->progress->value(), edge);
                 continue;
             }
 
@@ -2893,6 +3719,11 @@ environment.)">;
                 return;
             }
 
+            const bool overflowAfterWait = afterWait;
+            if (afterWait) {
+                sinceWait += nSamples;
+                afterWait = sinceWait <= afterWaitWindow + request;
+            }
             if (md.error_code == ::uhd::rx_metadata_t::ERROR_CODE_OVERFLOW) {
                 /*| frame: UHD marks both a buffer that ran over and a packet that never
                         arrived as an overflow, and tells them apart with out_of_sequence.
@@ -2903,6 +3734,9 @@ environment.)">;
                     _seqErrors.fetch_add(1, std::memory_order_relaxed);
                 } else {
                     _overflows.fetch_add(1, std::memory_order_relaxed);
+                    if (overflowAfterWait) {
+                        _overflowsAfterWait.fetch_add(1, std::memory_order_relaxed);
+                    }
                 }
                 _lastGapCause.store(overflowCause(md.out_of_sequence, _retunesOpen.load(std::memory_order_acquire) > 0), std::memory_order_relaxed);
             } else if (md.error_code != ::uhd::rx_metadata_t::ERROR_CODE_NONE && md.error_code != ::uhd::rx_metadata_t::ERROR_CODE_TIMEOUT
@@ -2930,7 +3764,7 @@ environment.)">;
             const bool                   clockPending = _clockSetPending.load(std::memory_order_acquire);
             std::uint64_t                shedHere     = 0;
             std::optional<std::uint64_t> markerCount;
-            if (const double rateNow = static_cast<double>(sample_rate.value); md.has_time_spec && rateNow > 0.0) {
+            if (const double rateNow = rateInForce(); md.has_time_spec && rateNow > 0.0) {
                 shedHere    = shedForBlock(haveExpected, clockPending, rateNow, expectedRate, expectedAt, md.time_spec);
                 markerCount = markerCountFor(true, haveExpected, clockPending, rateNow, expectedRate, shedHere);
                 if (shedHere != 0UL) {
@@ -2969,7 +3803,7 @@ environment.)">;
             delivered += nSamples;
             if (!shortfallSaid && (delivered >= shortfallCheckAt || gapHere)) {
                 const double elapsed   = std::chrono::duration<double>(std::chrono::steady_clock::now() - streamStart).count();
-                const double rateNowHz = static_cast<double>(sample_rate.value);
+                const double rateNowHz = rateInForce();
                 if (elapsed >= kShortfallWindowS) {
                     shortfallSaid = true;
                     if (const auto shortfall = deliveryShortfall(delivered, elapsed, rateNowHz); shortfall.value_or(0.0) > kShortfallFraction) {
@@ -2981,12 +3815,12 @@ environment.)">;
                 }
             }
 
-            const double rateHz = static_cast<double>(sample_rate.value);
+            const double rateHz = rateInForce();
 
             /*| frame: each tune the control thread finished puts its frequency tag on the
                     first sample it reached, which may fall inside this block or in a later
-                    one. The setting is written back from the newest request alone, so an
-                    older tune finishing late does not put its frequency back.
+                    one. The control thread publishes the frequency of the newest request
+                    alone, so an older tune finishing late does not put its frequency back.
             */
             if (const std::uint64_t posted = _tuneResultsPosted.load(std::memory_order_acquire); posted != tunesTaken) {
                 tunesTaken = posted;
@@ -2995,23 +3829,15 @@ environment.)">;
                 _tuneResults.clear();
             }
             frequencyTags.clear();
-            bool settingMoved = false;
             while (!tunesOpen.empty()) {
                 const TuneResult& tune = tunesOpen.front();
                 const auto        at   = tuneTagOffset(tune.after, md.has_time_spec ? std::optional<::uhd::time_spec_t>(md.time_spec) : std::nullopt, rateHz, nSamples);
                 if (!at.has_value()) {
                     break;
                 }
-                frequencyTags.emplace_back(*at, tune.heldHz);
-                if (tune.request == _tuneRequests) {
-                    frequency    = std::vector<double>{tune.heldHz};
-                    settingMoved = true;
-                }
+                frequencyTags.push_back({.offset = *at, .hz = tune.heldHz, .secondHz = tune.heldSecondHz});
                 _retunesOpen.fetch_sub(1, std::memory_order_acq_rel);
                 tunesOpen.erase(tunesOpen.begin());
-            }
-            if (settingMoved) {
-                this->settings().updateActiveParameters();
             }
             if (publishing && keepGoing()) {
                 /*| frame: the device stamps every packet with the tick its first sample was
@@ -3039,6 +3865,8 @@ environment.)">;
         }
     }
 };
+
+inline std::string Source::closedRadio() { return description::render(Source::descriptionFor(ProbedDomain{})); }
 
 } // namespace capture::uhd
 

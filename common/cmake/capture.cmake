@@ -41,6 +41,9 @@ else()
   set(CAPTURE_TESTING_DEFAULT OFF)
 endif()
 option(CAPTURE_ENABLE_TESTING "Build the capture test suite" ${CAPTURE_TESTING_DEFAULT})
+# The cases that stall a running graph and time its recovery on the wall clock. They serve
+# an analysis run; a CI run leaves them out.
+option(CAPTURE_ENABLE_ANALYSIS "Build the cases that time a stream on the wall clock" OFF)
 
 find_package(Threads REQUIRED)
 
@@ -201,7 +204,8 @@ option(CAPTURE_ENABLE_DISCOVERY_LIBRARY "Build the device discovery library" ${C
 # of the device under its type name. gr_add_block_library() generates the registration
 # units from that header into an object library, and capture_device() builds a shared
 # library, named as the top of this file states, from those objects into
-# lib/gnuradio-4/plugins of the build tree. A program that loads plugins from that directory
+# lib/gnuradio-4/plugins of the build tree, with capture_vendor_run_path() of the device's
+# vendor library as its installed run path. A program that loads plugins from that directory
 # creates the blocks by name. The libraries are on by default where GNU Radio 4's
 # block-library macros are found and this is the top-level project or a top that sets
 # CAPTURE_PACKAGE. gr_add_block_library() also installs a generated registration header
@@ -239,6 +243,39 @@ elseif(CAPTURE_BLOCK_LIBRARIES_MISSING)
   set(CAPTURE_BLOCK_LIBRARIES_REASON "${CAPTURE_BLOCK_LIBRARIES_MISSING}")
 endif()
 
+# capture_vendor_run_path(<out> <libraries>...)
+#
+# Sets <out> to the directory of each library given as a full path to a file outside the
+# toolchain's own library directories, for the run path of an installed library that links
+# it. A library in one of those directories adds none. A bare name or a target adds none, as
+# the function reads no path from it.
+# why: the install replaces the build tree's run path, which names every directory linked
+#     from, with the target's INSTALL_RPATH. Without the vendor directory there, an installed
+#     library linking a vendor library configured from a directory outside the loader's
+#     search does not load: dlopen() answers that the vendor library cannot be opened.
+function(capture_vendor_run_path out)
+  set(system "")
+  foreach(dir IN LISTS CMAKE_PLATFORM_IMPLICIT_LINK_DIRECTORIES CMAKE_CXX_IMPLICIT_LINK_DIRECTORIES)
+    if(IS_DIRECTORY "${dir}")
+      file(REAL_PATH "${dir}" real)
+      list(APPEND system "${real}")
+    endif()
+  endforeach()
+  set(dirs "")
+  foreach(lib IN LISTS ARGN)
+    if(NOT IS_ABSOLUTE "${lib}" OR NOT EXISTS "${lib}" OR IS_DIRECTORY "${lib}")
+      continue()
+    endif()
+    get_filename_component(dir "${lib}" DIRECTORY)
+    file(REAL_PATH "${dir}" real)
+    if(NOT real IN_LIST system)
+      list(APPEND dirs "${dir}")
+    endif()
+  endforeach()
+  list(REMOVE_DUPLICATES dirs)
+  set(${out} "${dirs}" PARENT_SCOPE)
+endfunction()
+
 # capture_device(<device> INCLUDE <directories> LIBRARY <libraries> [VERDICT <bool>])
 #
 # Each device directory calls this once its vendor lookup is done. INCLUDE is the vendor
@@ -254,7 +291,9 @@ endif()
 # the build tree, so a device added is parsed without a list to keep. A device enters the
 # discovery library through include/capture/<device>/Discovery.hpp, its fragment, and a
 # device without one stays out. The global property CAPTURE_BLOCKS_BUILT names each block
-# library built, for the top's install rules.
+# library built, for the top's install rules. The global property CAPTURE_LIBS_<device>, the
+# device word as given, names the vendor libraries of each device present. A consumer that
+# compiles the headers of some devices links those devices' libraries alone.
 function(capture_device device)
   cmake_parse_arguments(D "" "VERDICT" "INCLUDE;LIBRARY" ${ARGN})
   set(include "")
@@ -308,6 +347,7 @@ function(capture_device device)
     set_property(GLOBAL APPEND PROPERTY CAPTURE_BLOCKS_SKIPPED "${device} (${absent})")
     return()
   endif()
+  set_property(GLOBAL PROPERTY CAPTURE_LIBS_${device} ${D_LIBRARY})
   if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/include/capture/${device}/Discovery.hpp)
     set_property(GLOBAL APPEND PROPERTY CAPTURE_DISCOVERY_FAMILIES ${device})
     set_property(GLOBAL APPEND PROPERTY CAPTURE_DISCOVERY_LIBS ${D_LIBRARY})
@@ -345,6 +385,10 @@ function(capture_device device)
                                                                       ${PROJECT_BINARY_DIR}/lib/gnuradio-4/plugins)
   target_link_libraries(${library} PUBLIC gnuradio4::gnuradio-core gnuradio4::gnuradio-blocklib-core capture-interface
                         PRIVATE ${D_LIBRARY})
+  capture_vendor_run_path(runPath ${D_LIBRARY})
+  if(runPath)
+    set_property(TARGET ${library} APPEND PROPERTY INSTALL_RPATH ${runPath})
+  endif()
   set_property(GLOBAL APPEND PROPERTY CAPTURE_BLOCKS_BUILT ${library})
 endfunction()
 
@@ -502,7 +546,8 @@ function(capture_finish discovery alias)
   # common/src/common/DiscoveryLibrary.cpp defines them over the fragments
   # capture_discovery_sources() lists. The discovery library is that source over every
   # device whose vendor header, vendor library and fragment this configure found, as a
-  # shared library linking those vendor libraries. A device whose detection states a
+  # shared library linking those vendor libraries, with capture_vendor_run_path() of them as
+  # its installed run path. A device whose detection states a
   # verdict of its own is held to it, so a vendor library below its minimum is left out. The
   # library is on by default where the header parse is.
   if(CAPTURE_ENABLE_DISCOVERY_LIBRARY AND CAPTURE_GR4)
@@ -517,6 +562,10 @@ function(capture_finish discovery alias)
     target_link_libraries(${discovery} PUBLIC capture-interface)
     target_compile_options(${discovery} PRIVATE ${CAPTURE_WARNINGS})
     target_link_libraries(${discovery} PRIVATE capture-device-headers ${CAPTURE_GR4} ${libs})
+    capture_vendor_run_path(runPath ${libs})
+    if(runPath)
+      set_property(TARGET ${discovery} APPEND PROPERTY INSTALL_RPATH ${runPath})
+    endif()
     message(STATUS "capture: the discovery library carries ${families}")
   elseif(CAPTURE_ENABLE_DISCOVERY_LIBRARY)
     message(STATUS "capture: the discovery library is NOT built (no gnuradio4)")

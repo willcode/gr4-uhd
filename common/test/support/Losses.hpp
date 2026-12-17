@@ -12,12 +12,9 @@
 
 #include <boost/ut.hpp>
 
-#include <algorithm>
 #include <complex>
 #include <cstddef>
 #include <cstdint>
-#include <format>
-#include <iterator>
 #include <optional>
 #include <span>
 #include <string>
@@ -68,50 +65,37 @@ Marker takeMarkers(Reader& reader) {
 // The count a marker carries for a loss of samples.
 inline std::optional<gr::Size_t> countOf(std::uint64_t samples) { return static_cast<gr::Size_t>(samples); }
 
+// The batch that turns a block's time tags off. A block without emit_time_tags fails to compile here.
+template <typename Block>
+    requires requires(const Block& blk) { blk.settings.emit_time_tags; }
+gr::property_map timeTagsOff(const Block& /*blk*/) {
+    return gr::property_map{{"emit_time_tags", false}};
+}
+
 /*| contract: publish a short block through holdAndPublish, as a drain pass does, with the
         timing tag off, and answer the gap keys the reader took.
 */
 template <typename Block, typename Reader>
 Marker publishAndTake(Block& blk, Reader& reader) {
-    blk.emit_timing_tags = false;
+    std::ignore = blk.set(timeTagsOff(blk));
     const std::vector<std::complex<float>> block(4UZ);
     int                                    turns = 0;
     std::ignore                                  = holdAndPublish(blk, std::span<const std::complex<float>>(block), 0UL, [&turns] { return ++turns < 100; });
     return takeMarkers(reader);
 }
 
-/*| contract: a loss, a publish that places nothing, a second loss and then a publish leave
-        one marker on the first sample placed, carrying both losses. markLoss raises the loss
-        and answers its count.
+/*| contract: a block states the two loss counts as Status values with the counts given,
+        which a host reads through get() as dropped_samples and dropped_markers.
 */
-template <typename Block, typename Reader, typename MarkLoss>
-void expectAnUnplacedMarkerJoinsTheNext(Block& blk, Reader& reader, MarkLoss&& markLoss, std::string_view who) {
+template <typename Block>
+void expectLossStatus(const Block& blk, std::uint64_t samples, std::uint64_t markers, std::string_view who) {
     using namespace boost::ut;
-    blk.emit_timing_tags                   = false;
-    const std::uint64_t                    first = markLoss();
-    const std::vector<std::complex<float>> block(4UZ);
-    const std::size_t                      none = holdAndPublish(blk, std::span<const std::complex<float>>(block), 0UL, [] { return false; });
-    expect(none == 0UZ && takeMarkers(reader).tags == 0UZ) << who << ": a publish that places nothing places no marker";
-    const std::uint64_t second = markLoss();
-    const Marker        marker = publishAndTake(blk, reader);
-    expect(marker.tags == 1UZ && marker.markers == 1UZ) << who << ": the next publish places one marker";
-    expect(marker.count == countOf(first + second)) << who << ": carrying both losses";
-}
-
-/*| contract: a reading set states rx_dropped_samples and, after it, rx_dropped_markers, with
-        the values given. The first is a glance row labeled "Dropped samples", the second a
-        detail row labeled "Lost markers", and both read good.
-*/
-inline void expectLossReadings(const std::vector<SensorReading>& readings, std::uint64_t samples, std::size_t markers, std::string_view who) {
-    using namespace boost::ut;
-    const auto at = std::ranges::find_if(readings, [](const SensorReading& r) { return r.id == kDroppedSamplesReading; });
-    expect(fatal(at != readings.end())) << who << ": states rx_dropped_samples";
-    const auto after = std::find_if(std::next(at), readings.end(), [](const SensorReading& r) { return r.id == kDroppedMarkersReading; });
-    expect(fatal(after != readings.end())) << who << ": and rx_dropped_markers after it";
-    const SensorReading& dropped = *at;
-    const SensorReading& lost    = *after;
-    expect(dropped.label == "Dropped samples" && dropped.value == std::format("{}", samples) && dropped.good && dropped.brief) << who << ": the dropped samples on a glance row, good, reading " << dropped.value;
-    expect(lost.label == "Lost markers" && lost.value == std::format("{}", markers) && lost.good && !lost.brief) << who << ": the lost markers on a detail row, good, reading " << lost.value;
+    const auto dropped = blk.template get<std::uint64_t>(kDroppedSamplesSensor);
+    expect(fatal(dropped.has_value())) << who << ": states the dropped samples";
+    expect(*dropped == samples) << who << ": the dropped samples read " << samples << "; they read " << *dropped;
+    const auto lost = blk.template get<std::uint64_t>(kDroppedMarkersSensor);
+    expect(fatal(lost.has_value())) << who << ": states the dropped markers";
+    expect(*lost == markers) << who << ": the lost markers read " << markers << "; they read " << *lost;
 }
 
 } // namespace capture::test

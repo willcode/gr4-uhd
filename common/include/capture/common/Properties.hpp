@@ -10,8 +10,10 @@
 
 #include <capture/common/ControlDesc.hpp>
 #include <capture/common/Discovery.hpp>
+#include <capture/common/Texts.hpp>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <exception>
 #include <expected>
@@ -25,35 +27,32 @@
 #include <utility>
 #include <vector>
 
-/*| role: the four message properties every device block answers, and the property maps
-        a control descriptor, a sensor reading and a device listing travel in.
+/*| role: the two message properties every device block answers, and the property maps a
+        control descriptor and a device listing travel in.
     frame: the keys of every map here are stated once, in knowledge/common.md, and
         the conversions below are their one spelling.
     contract: controls answers Get with the surface the block states for the device it holds,
         and Subscribe with the same surface; a subscriber then receives it again, as a
-        notification, each time it differs from the one last sent. control answers Set of one
-        id and one value with the value in force after the write, or an error naming the id
-        and the cause. sensors answers Get with one reading set, the block's stream state
-        first; a subscriber receives every set a Get produces for another caller. devices
-        answers Get with the family's listing.
-    contract: a block registers the four when it is built, so a block that has not started
+        notification, each time it differs from the one last sent. devices answers Get with
+        the family's listing.
+    contract: a host writes a device through the block's settings, set() or a settings
+        message, and reads a device's readings and counters through get() of its Status
+        members. The surface states each setting's domain on the unit in force, which no
+        setting's description carries.
+    contract: a block registers the two when it is built, so a block that has not started
         answers them too. controls then answers the surface the discovery probe states for the
-        selector, the rate, the frequency, the gain mode and the wire format the block holds
-        staged or set, control stages a SAMPLE_RATE, FREQUENCY or GAIN_MODE write and refuses
-        every other id, and sensors answers the stream state alone.
+        selector, the rate, the frequency, the gain mode and the wire format the block's
+        settings hold.
     contract: each block states controlSurface(), the surface of the device it holds at the
         rate and the frequency in force, computed from a Snapshot without the block's control
         mutex. Its controlProperty() forwards to answerControlProperty.
     trap: every answer runs on the scheduler worker that runs the block, and holds the
-        block's stream while it is made. A full sensor sweep can take most of a second. A
-        sensors Get therefore takes the brief sweep unless it asks for the full one.
+        block's stream while it is made.
 */
 namespace capture {
 
 namespace property {
 inline constexpr const char* kControls = "controls";
-inline constexpr const char* kControl  = "control";
-inline constexpr const char* kSensors  = "sensors";
 inline constexpr const char* kDevices  = "devices";
 } // namespace property
 
@@ -88,6 +87,94 @@ inline std::optional<double> numberIn(const gr::pmt::Value& v) {
 inline const gr::pmt::Value* field(const gr::property_map& map, std::string_view key) {
     const auto it = map.find(key);
     return it == map.end() ? nullptr : &it->second;
+}
+
+// The number a map holds under key, and nothing where it holds none or no number there.
+inline std::optional<double> numberAt(const gr::property_map& map, std::string_view key) {
+    const auto* v = field(map, key);
+    return v == nullptr ? std::nullopt : numberIn(*v);
+}
+
+/*| contract: the gain an entry of a one-channel block's gain_elements holds: a number, or
+        the one entry of a list of one. An empty list, a longer list and any other value hold
+        none, and the element then keeps the gain it has.
+*/
+inline std::optional<double> elementNumberIn(const gr::pmt::Value& v) {
+    if (const auto* list = v.get_if<gr::Tensor<double>>(); list != nullptr) {
+        return list->size() == 1UZ ? std::optional<double>(*list->begin()) : std::nullopt;
+    }
+    if (const auto* list = v.get_if<gr::Tensor<float>>(); list != nullptr) {
+        return list->size() == 1UZ ? std::optional<double>(static_cast<double>(*list->begin())) : std::nullopt;
+    }
+    return numberIn(v);
+}
+
+/*| contract: the gains an entry of gain_elements holds, one per listed channel in the order
+        the channels setting lists them: a number as a list of one, a list of numbers as it
+        stands, and nothing for any other value.
+*/
+inline std::optional<std::vector<double>> elementListIn(const gr::pmt::Value& v) {
+    if (const auto* list = v.get_if<gr::Tensor<double>>(); list != nullptr) {
+        return std::vector<double>(list->begin(), list->end());
+    }
+    if (const auto* list = v.get_if<gr::Tensor<float>>(); list != nullptr) {
+        return std::vector<double>(list->begin(), list->end());
+    }
+    if (const std::optional<double> dB = numberIn(v)) {
+        return std::vector<double>{*dB};
+    }
+    return std::nullopt;
+}
+
+/*| contract: why the check refuses an entry of gain_elements on a block that streams
+        channels channels, or nothing: it holds an empty list, which changes nothing, or one
+        finite number per channel, a number counting as a list of one. A list of another
+        length reads "RX expected 0 or 2 entries, got 1".
+    verified-by: the case of each multichannel family whose name ends in
+        the-element-gains-stand-in-the-channel-group
+*/
+inline std::optional<std::string> elementListRefusal(std::string_view element, const gr::pmt::Value& v, std::size_t channels) {
+    const std::optional<std::vector<double>> list = elementListIn(v);
+    if (!list) {
+        return std::format("{} {}", element, text::kNotFinite);
+    }
+    if (!list->empty() && list->size() != channels) {
+        return std::format("{} {}", element, text::entries(std::format("0 or {}", channels), list->size()));
+    }
+    if (std::ranges::any_of(*list, [](double dB) { return !std::isfinite(dB); })) {
+        return std::format("{} {}", element, text::kNotFinite);
+    }
+    return std::nullopt;
+}
+
+/*| contract: why the check refuses an entry of a one-channel block's gain_elements, or
+        nothing: it holds a finite number, a list of one finite number, or an empty list.
+        A longer list reads "LNA expected 0 or 1 entries, got 2".
+    verified-by: the case whose name ends in the-element-gains-stand-in-the-channel that
+        sends a list of two through a one-channel block's check
+*/
+inline std::optional<std::string> elementEntryRefusal(std::string_view element, const gr::pmt::Value& v) { return elementListRefusal(element, v, 1UZ); }
+
+// The gain a one-channel block's gain_elements holds under key, as elementNumberIn reads it.
+inline std::optional<double> elementAt(const gr::property_map& map, std::string_view key) {
+    const auto* v = field(map, key);
+    return v == nullptr ? std::nullopt : elementNumberIn(*v);
+}
+
+/*| contract: a one-channel block's gain_elements with every entry a number: a list of one as
+        its entry, and an empty list as the entry before the batch, or left out where before
+        holds none. The hook writes the map back in this form, which get() then answers.
+*/
+inline gr::property_map elementNumbersOf(const gr::property_map& asked, const gr::property_map& before) {
+    gr::property_map out;
+    for (const auto& [element, value] : asked) {
+        if (const std::optional<double> dB = elementNumberIn(value)) {
+            out.insert_or_assign(element, *dB);
+        } else if (const auto it = before.find(element); it != before.end()) {
+            out.insert_or_assign(element, it->second);
+        }
+    }
+    return out;
 }
 
 inline std::string textField(const gr::property_map& map, std::string_view key) {
@@ -144,7 +231,12 @@ inline gr::Message errorReply(gr::Message request, std::string reason) {
         present and empty where the descriptor has none; is_gain, rate_derived, session_only
         and any_in_range as booleans; applies_at as the string "runtime" or "start"; ranges as
         a list of [min, max] pairs of numbers, present and empty where the descriptor has one
-        span.
+        span; depends_on as a string, the id of the toggle the control acts under, present and
+        empty where it acts on its own; setting and element as strings, the setting a host
+        writes and the key of its map for a gain element, present and empty where the family
+        states none; choices as a list of strings, the enumerator name of each option, present
+        and empty where the control is no enumeration; reading as a string, the Status value
+        that states what the device holds, present and empty where the setting states it.
 */
 inline gr::property_map controlToMap(const ControlDesc& c) {
     gr::property_map m;
@@ -164,6 +256,11 @@ inline gr::property_map controlToMap(const ControlDesc& c) {
     m["session_only"]         = c.sessionOnly;
     m["applies_at"]           = std::string(c.appliesAt == AppliesAt::Start ? "start" : "runtime");
     m["any_in_range"]         = c.anyInRange;
+    m["depends_on"]           = c.dependsOn;
+    m["setting"]              = c.setting;
+    m["element"]              = c.element;
+    m["choices"]              = c.choices;
+    m["reading"]              = c.reading;
     gr::Tensor<gr::pmt::Value> spans;
     spans.reserve(c.ranges.size());
     for (const auto& [lo, hi] : c.ranges) {
@@ -196,13 +293,21 @@ inline ControlDesc controlFromMap(const gr::property_map& m) {
     c.sessionOnly        = detail::flagField(m, "session_only", c.sessionOnly);
     c.appliesAt          = detail::textField(m, "applies_at") == "start" ? AppliesAt::Start : AppliesAt::Runtime;
     c.anyInRange         = detail::flagField(m, "any_in_range", c.anyInRange);
-    if (const auto* v = detail::field(m, "options")) {
-        if (const auto* list = v->get_if<gr::Tensor<gr::pmt::Value>>()) {
-            for (const auto& option : *list) {
-                c.options.push_back(option.value_or(std::string{}));
+    c.dependsOn          = detail::textField(m, "depends_on");
+    c.setting            = detail::textField(m, "setting");
+    c.element            = detail::textField(m, "element");
+    c.reading            = detail::textField(m, "reading");
+    const auto wordsIn   = [&m](std::string_view key, std::vector<std::string>& words) {
+        if (const auto* v = detail::field(m, key)) {
+            if (const auto* list = v->get_if<gr::Tensor<gr::pmt::Value>>()) {
+                for (const auto& word : *list) {
+                    words.push_back(word.value_or(std::string{}));
+                }
             }
         }
-    }
+    };
+    wordsIn("options", c.options);
+    wordsIn("choices", c.choices);
     if (const auto* v = detail::field(m, "list_values")) {
         if (const auto* list = v->get_if<gr::Tensor<double>>()) {
             c.listValues.assign(list->begin(), list->end());
@@ -220,23 +325,6 @@ inline ControlDesc controlFromMap(const gr::property_map& m) {
     return c;
 }
 
-/*| contract: one reading as a property map: id, label and value as strings, good and brief
-        as booleans.
-*/
-inline gr::property_map sensorToMap(const SensorReading& s) {
-    gr::property_map m;
-    m["id"]    = s.id;
-    m["label"] = s.label;
-    m["value"] = s.value;
-    m["good"]  = s.good;
-    m["brief"] = s.brief;
-    return m;
-}
-
-inline SensorReading sensorFromMap(const gr::property_map& m) {
-    return {.id = detail::textField(m, "id"), .label = detail::textField(m, "label"), .value = detail::textField(m, "value"), .good = detail::flagField(m, "good", true), .brief = detail::flagField(m, "brief", true)};
-}
-
 // The body of a controls reply: the surface as a list of descriptor maps under "controls".
 inline gr::property_map controlsReply(std::span<const ControlDesc> surface) {
     std::vector<gr::property_map> maps;
@@ -251,24 +339,6 @@ inline std::vector<ControlDesc> controlsFromReply(const gr::property_map& body) 
     std::vector<ControlDesc> out;
     for (const auto& m : detail::mapsIn(body, "controls")) {
         out.push_back(controlFromMap(m));
-    }
-    return out;
-}
-
-// The body of a sensors reply: the readings as a list of maps under "sensors".
-inline gr::property_map sensorsReply(std::span<const SensorReading> readings) {
-    std::vector<gr::property_map> maps;
-    maps.reserve(readings.size());
-    for (const auto& s : readings) {
-        maps.push_back(sensorToMap(s));
-    }
-    return {{"sensors", detail::listOf(std::move(maps))}};
-}
-
-inline std::vector<SensorReading> sensorsFromReply(const gr::property_map& body) {
-    std::vector<SensorReading> out;
-    for (const auto& m : detail::mapsIn(body, "sensors")) {
-        out.push_back(sensorFromMap(m));
     }
     return out;
 }
@@ -295,12 +365,12 @@ inline std::vector<std::pair<std::string, std::string>> devicesFromReply(const g
     return out;
 }
 
-/*| role: what one block keeps for its properties: who subscribed to controls and sensors, and
-        the surface last sent to the controls subscribers.
+/*| role: what one block keeps for its properties: who subscribed to controls, and the surface
+        last sent to them.
     invariant: a member of every device block, declared before the teardown guard and built
-        from the block's own pointer, which registers the four properties on the block.
-    why: its own mutex, because the settings drain sends a changed surface on the block's own
-        thread while the scheduler's worker adds and removes subscribers.
+        from the block's own pointer, which registers the two properties on the block.
+    why: its own mutex, because the settings hook sends a changed surface on the thread that
+        applies the block's settings while the scheduler's worker adds and removes subscribers.
 */
 struct ControlProperties {
     ControlProperties() = default;
@@ -308,14 +378,13 @@ struct ControlProperties {
     template <typename TBlock>
     explicit ControlProperties(TBlock* blk) {
         using Callback = gr::BlockBase::PropertyCallback;
-        for (const char* name : {property::kControls, property::kControl, property::kSensors, property::kDevices}) {
+        for (const char* name : {property::kControls, property::kDevices}) {
             blk->propertyCallbacks.try_emplace(name, static_cast<Callback>(&TBlock::controlProperty));
         }
     }
 
     std::mutex               mutex;
     std::set<std::string>    controlsClients;
-    std::set<std::string>    sensorsClients;
     std::vector<ControlDesc> lastSurface;
 };
 
@@ -356,10 +425,9 @@ private:
     invariant: the surface is read, compared with the one last sent, recorded and sent under
         the one subscriber mutex, in that order. Two threads sending at once therefore send in
         the order they read, and the last surface sent is the last one read.
-    frame: each block calls this after its settings drain and at the end of its start, and the
-        control property calls it after every write, which covers every path that moves a
-        surface: the rate, the frequency, the device a start opened, and a control whose write
-        moves another control's domain.
+    frame: each block calls this after its settings hook and at the end of its start, which
+        covers every path that moves a surface: the rate, the frequency, the device a start
+        opened, and a setting whose write moves another control's domain.
 */
 template <typename TBlock>
 void publishControlSurface(TBlock& blk) {
@@ -388,6 +456,33 @@ template <typename TBlock>
 struct ControlSurfaceCheck {
     TBlock& blk;
     ~ControlSurfaceCheck() { publishControlSurface(blk); }
+};
+
+/*| contract: on leaving its scope, a frequency the batch set to no entry and the hook left
+        empty is assigned the frequency of old, the tune in force, as an empty overall gain
+        list is assigned the gain in force. The unit keeps its tune: the hook ran with the empty list
+        and wrote none. At the setup call old holds the declared defaults rather than a tune,
+        and the frequency stays empty. A hook that throws assigns nothing. A settings hook
+        declares one after it knows whether this is the setup call.
+    why: an assigned setting keeps its changed flag for the rest of the hook, so the
+        frequency assigned at the start would read as a tune the batch asked for.
+*/
+template <typename TSettings>
+struct EmptyFrequencyKeepsTune {
+    TSettings&       s;
+    const TSettings& old;
+    const bool       asked;
+    const int        exceptionsAtEntry = std::uncaught_exceptions();
+
+    EmptyFrequencyKeepsTune(TSettings& settings, const TSettings& before, bool atSetUp)
+        : s(settings), old(before), asked(!atSetUp && settings.frequency.changed() && settings.frequency->empty()) {}
+    EmptyFrequencyKeepsTune(const EmptyFrequencyKeepsTune&)            = delete;
+    EmptyFrequencyKeepsTune& operator=(const EmptyFrequencyKeepsTune&) = delete;
+    ~EmptyFrequencyKeepsTune() {
+        if (asked && s.frequency->empty() && std::uncaught_exceptions() == exceptionsAtEntry) {
+            s.frequency = old.frequency.value;
+        }
+    }
 };
 
 /*| contract: the stream state of a block, one of the words of stream_state, from its lifecycle
@@ -422,70 +517,7 @@ std::string_view streamStateOf(const TBlock& blk) {
     return stream_state::kStopped;
 }
 
-// The stream state as a reading: brief, and good while the stream runs.
-template <typename TBlock>
-SensorReading streamStateReading(const TBlock& blk) {
-    const std::string_view word = streamStateOf(blk);
-    return {.id = detail::TransmitBlock<TBlock> ? kTxStreamStateReading : kStreamStateReading, .label = "Stream", .value = std::string(word), .good = word == stream_state::kStreaming, .brief = true};
-}
-
 namespace detail {
-
-/*| contract: a block that keeps its readings in a cache answers from cachedSensors, which reads
-        no device on the thread that serves the block's messages. Any other block sweeps its
-        device here.
-*/
-template <typename TBlock>
-std::optional<std::vector<SensorReading>> sweepSensors(TBlock& blk, bool full) {
-    std::vector<SensorReading> out;
-    if constexpr (requires { blk.cachedSensors(out, TBlock::SensorSweep::Full); }) {
-        if (!blk.cachedSensors(out, full ? TBlock::SensorSweep::Full : TBlock::SensorSweep::Brief)) {
-            return std::nullopt;
-        }
-    } else if constexpr (requires { typename TBlock::SensorSweep; }) {
-        if (!blk.readSensors(out, full ? TBlock::SensorSweep::Full : TBlock::SensorSweep::Brief)) {
-            return std::nullopt;
-        }
-    } else if constexpr (requires { blk.readSensors(out); }) {
-        if (!blk.readSensors(out)) {
-            return std::nullopt;
-        }
-    }
-    return out;
-}
-
-template <typename TBlock>
-bool deviceIsUp(const TBlock& blk) {
-    if constexpr (requires { blk.deviceUp(); }) {
-        return blk.deviceUp();
-    } else {
-        return true;
-    }
-}
-
-template <typename TBlock>
-bool writeControl(TBlock& blk, const ControlDesc& desc, double value) {
-    if constexpr (requires { blk.setElementGain(desc.id, value); }) {
-        if (desc.isGain) {
-            return blk.setElementGain(desc.id, value);
-        }
-    }
-    return blk.setControl(desc.id, value);
-}
-
-// The value the block reads back for one control, or nothing where it keeps no record of it.
-template <typename TBlock>
-std::optional<double> readBack(TBlock& blk, const ControlDesc& desc) {
-    if constexpr (requires { blk.elementGain(desc.id); }) {
-        if (desc.isGain) {
-            return blk.elementGain(desc.id);
-        }
-    }
-    if constexpr (requires { blk.controlValue(desc.id); }) {
-        return blk.controlValue(desc.id);
-    }
-    return std::nullopt;
-}
 
 // Whether the block has not started: built, and initialized where a graph holds it.
 template <typename TBlock>
@@ -495,18 +527,21 @@ bool unstarted(const TBlock& blk) {
 }
 
 /*| contract: the context the block's next start would open its unit with: the selector, the
-        rate, the first frequency, the automatic gain mode and the wire format, each as the
-        block holds it staged, or as it holds it set where nothing is staged. A block that
-        declares no gain_mode or no wire_format leaves that field at its default.
+        rate, the first frequency, the automatic gain mode, the first channel's where a list
+        holds one per channel, and the wire format, each as get()
+        answers it, which on a block that does not run includes a value set that waits for the
+        next start. A block that declares no gain_mode or no wire_format leaves that field at
+        its default.
+    why: get() rather than the block's Settings member, since this runs on the thread that
+        serves the block's messages while the apply may be writing the member.
 */
 template <typename TBlock>
 TruthContext stagedContext(TBlock& blk) {
-    const gr::property_map staged = blk.settings().stagedParameters();
-    const auto             held   = [&](const std::string& key) -> std::optional<gr::pmt::Value> {
-        if (const auto* v = field(staged, key)) {
-            return *v;
+    const auto held = [&](const std::string& key) -> std::optional<gr::pmt::Value> {
+        if (auto v = blk.get(key); v.has_value()) {
+            return std::move(v->value);
         }
-        return blk.settings().get(key);
+        return std::nullopt;
     };
     TruthContext ctx;
     if (const std::optional<gr::pmt::Value> v = held("device_parameter")) {
@@ -523,7 +558,11 @@ TruthContext stagedContext(TBlock& blk) {
         }
     }
     if (const std::optional<gr::pmt::Value> v = held("gain_mode")) {
-        ctx.gainMode = numberIn(*v).value_or(0.0) != 0.0;
+        if (const auto* list = v->get_if<gr::Tensor<bool>>(); list != nullptr) {
+            ctx.gainMode = !list->empty() && (*list)[0UZ]; // a mode per channel: the first channel's
+        } else {
+            ctx.gainMode = numberIn(*v).value_or(0.0) != 0.0;
+        }
     }
     if (const std::optional<gr::pmt::Value> v = held("wire_format")) {
         ctx.wireFormat = v->value_or(std::string{});
@@ -550,7 +589,7 @@ std::optional<gr::Message> answerControls(TBlock& blk, gr::Message message) {
         return std::nullopt;
     }
     if (message.cmd != Get && message.cmd != Subscribe) {
-        return errorReply(std::move(message), "controls answers Get, Subscribe and Unsubscribe; a control is written through the control property");
+        return errorReply(std::move(message), "controls: invalid command (Get, Subscribe, Unsubscribe)");
     }
     /*| contract: a block that has not started holds no unit, so it answers what the discovery
             probe answers for the unit its settings name, and an error where the probe could
@@ -572,120 +611,6 @@ std::optional<gr::Message> answerControls(TBlock& blk, gr::Message message) {
     return message;
 }
 
-template <typename TBlock>
-gr::Message answerControl(TBlock& blk, gr::Message message) {
-    if (message.cmd != gr::message::Command::Set) {
-        return errorReply(std::move(message), "control answers Set with an id and a value");
-    }
-    if (!message.data.has_value()) {
-        return errorReply(std::move(message), "control: the request carries no id and value");
-    }
-    const std::string id = textField(*message.data, "id");
-    const auto*       v  = field(*message.data, "value");
-    const auto        requested = v == nullptr ? std::nullopt : numberIn(*v);
-    if (!requested.has_value()) {
-        return errorReply(std::move(message), std::format("control {}: the request carries no numeric value", id));
-    }
-    /*| contract: SAMPLE_RATE and FREQUENCY stage the setting of the same meaning, unbounded, and
-            the block applies it as it applies any setting write: at its next settings drain,
-            where it writes back the value the device took and refuses a frequency outside its
-            coverage. The reply states the staged value and read_back false.
-    */
-    if (id == kSampleRateControl || id == kFrequencyControl) {
-        const bool       rate = id == kSampleRateControl;
-        gr::property_map setting;
-        if (rate) {
-            setting["sample_rate"] = *requested;
-        } else {
-            setting["frequency"] = std::vector<double>{*requested};
-        }
-        if (const gr::property_map refused = blk.settings().setStaged(setting); !refused.empty()) {
-            return errorReply(std::move(message), std::format("control {}: the block refused the {} setting", id, rate ? "sample_rate" : "frequency"));
-        }
-        message.data = gr::property_map{{"id", id}, {"value", *requested}, {"requested", *requested}, {"read_back", false}};
-        return message;
-    }
-    /*| contract: GAIN_MODE stages gain_mode, true for any value but zero, where the surface
-            the block states carries the descriptor, and the block applies it at its next
-            settings drain. The reply states the staged mode and read_back false. A block whose
-            surface carries no GAIN_MODE refuses the id as it refuses any id it does not state.
-    */
-    if (id == kGainModeControl) {
-        const auto stated = surfaceOf(blk);
-        if (!stated.has_value()) {
-            return errorReply(std::move(message), std::format("control {}: {}", id, stated.error()));
-        }
-        if (std::ranges::none_of(*stated, [](const ControlDesc& c) { return c.id == kGainModeControl; })) {
-            return errorReply(std::move(message), std::format("control {}: the device states no control of that id", id));
-        }
-        const bool on = *requested != 0.0;
-        if (const gr::property_map refused = blk.settings().setStaged({{"gain_mode", on}}); !refused.empty()) {
-            return errorReply(std::move(message), std::format("control {}: the block refused the gain_mode setting", id));
-        }
-        message.data = gr::property_map{{"id", id}, {"value", on ? 1.0 : 0.0}, {"requested", *requested}, {"read_back", false}};
-        return message;
-    }
-    const std::vector<ControlDesc> surface = blk.controlSurface();
-    const auto                     desc    = std::ranges::find_if(surface, [&id](const ControlDesc& c) { return c.id == id; });
-    if (desc == surface.end()) {
-        return errorReply(std::move(message), std::format("control {}: the device states no control of that id", id));
-    }
-    if (!writeControl(blk, *desc, *requested)) {
-        return errorReply(std::move(message), deviceIsUp(blk) ? std::format("control {}: the device refused {}", id, *requested) : std::format("control {}: the block holds no open device", id));
-    }
-    const std::optional<double> held = readBack(blk, *desc);
-    message.data                     = gr::property_map{{"id", id}, {"value", held.value_or(clampToControl(*desc, *requested))}, {"requested", *requested}, {"read_back", held.has_value()}};
-    publishControlSurface(blk);
-    return message;
-}
-
-template <typename TBlock>
-std::optional<gr::Message> answerSensors(TBlock& blk, gr::Message message) {
-    using enum gr::message::Command;
-    auto& state = blk._controlProperties;
-    if (message.cmd == Subscribe || message.cmd == Unsubscribe) {
-        std::lock_guard lock(state.mutex);
-        if (message.cmd == Subscribe) {
-            state.sensorsClients.insert(message.clientRequestID);
-        } else {
-            state.sensorsClients.erase(message.clientRequestID);
-        }
-        return std::nullopt;
-    }
-    if (message.cmd != Get) {
-        return errorReply(std::move(message), "sensors answers Get, Subscribe and Unsubscribe");
-    }
-    /*| contract: the stream state first, then the device's readings while the device is up.
-            A block whose device is down answers the stream state alone, and one whose device
-            is up and did not answer the sweep answers an error.
-    */
-    const bool                 full = message.data.has_value() && textField(*message.data, "sweep") == "full";
-    std::vector<SensorReading> readings{streamStateReading(blk)};
-    if (deviceIsUp(blk)) {
-        const auto swept = sweepSensors(blk, full);
-        if (swept.has_value()) {
-            readings.insert(readings.end(), swept->begin(), swept->end());
-        } else if (deviceIsUp(blk)) {
-            return errorReply(std::move(message), "sensors: the device did not answer");
-        } else {
-            readings = {streamStateReading(blk)};
-        }
-    }
-    gr::property_map      body = sensorsReply(readings);
-    std::set<std::string> clients;
-    {
-        std::lock_guard lock(state.mutex);
-        clients = state.sensorsClients;
-    }
-    for (const auto& client : clients) {
-        if (client != message.clientRequestID) {
-            blk.emitMessage(property::kSensors, body, client);
-        }
-    }
-    message.data = std::move(body);
-    return message;
-}
-
 /*| contract: the family's listing, started block or not. A family whose listing opens a unit
         to name it states kListingOpens, and lists nothing unless the request carries
         {allow_open: true}; the reply says so under "opens" either way. A listing that throws
@@ -696,7 +621,7 @@ std::optional<gr::Message> answerSensors(TBlock& blk, gr::Message message) {
 template <typename TBlock>
 gr::Message answerDevices(gr::Message message) {
     if (message.cmd != gr::message::Command::Get) {
-        return errorReply(std::move(message), "devices answers Get");
+        return errorReply(std::move(message), "devices: invalid command (Get)");
     }
     const bool                                       allowOpen = message.data.has_value() && flagField(*message.data, "allow_open", false);
     std::vector<std::pair<std::string, std::string>> listing;
@@ -704,7 +629,7 @@ gr::Message answerDevices(gr::Message message) {
         try {
             listing = TBlock::enumerateDevices();
         } catch (const std::exception& e) {
-            return errorReply(std::move(message), std::format("devices: the {} listing failed: {}", TBlock::kDevice, e.what()));
+            return errorReply(std::move(message), std::format("devices: {} listing failed: {}", TBlock::kDevice, e.what()));
         }
     }
     message.data = devicesReply(listing, TBlock::kListingOpens);
@@ -713,33 +638,27 @@ gr::Message answerDevices(gr::Message message) {
 
 } // namespace detail
 
-/*| contract: the answer to one message for any of the four properties, the reply the
-        framework sends back to the caller, or nothing where the command takes no reply. A
-        block's own property callback forwards here.
+/*| contract: the answer to one message for either property, the reply the framework sends
+        back to the caller, or nothing where the command takes no reply. A block's own property
+        callback forwards here.
 */
 template <typename TBlock>
 std::optional<gr::Message> answerControlProperty(TBlock& blk, std::string_view name, gr::Message message) {
     if (name == property::kControls) {
         return detail::answerControls(blk, std::move(message));
     }
-    if (name == property::kControl) {
-        return detail::answerControl(blk, std::move(message));
-    }
-    if (name == property::kDevices) {
-        return detail::answerDevices<TBlock>(std::move(message));
-    }
-    return detail::answerSensors(blk, std::move(message));
+    return detail::answerDevices<TBlock>(std::move(message));
 }
 
 /*| contract: send the surface of the device the block has just opened to the controls
         subscribers it kept from an earlier run or from before its start. Each block calls this
-        at the end of a start that opened its device. It also registers the four properties
+        at the end of a start that opened its device. It also registers the two properties
         where the block has not, and a registration of a name already present changes nothing.
 */
 template <typename TBlock>
 void offerControlProperties(TBlock& blk) {
     using Callback = gr::BlockBase::PropertyCallback;
-    for (const char* name : {property::kControls, property::kControl, property::kSensors, property::kDevices}) {
+    for (const char* name : {property::kControls, property::kDevices}) {
         blk.propertyCallbacks.try_emplace(name, static_cast<Callback>(&TBlock::controlProperty));
     }
     publishControlSurface(blk);

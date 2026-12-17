@@ -10,13 +10,13 @@ interface, its property tree and its metadata error codes. The two are peers.
 describes the device rather than one direction, each taking a `Direction` where the two
 halves differ: the truth record and the one reader that fills it, the probe that opens a unit
 to run that reader, the device listing and the device-string test, the address-key writer,
-the reference and timing writes, the subdevice-spec write, the unchanged-write test, the wire-format list, the
-read-back carrier and the tune test, the master-clock read taken as two calls, the clock a
-device fixed at the open, the rate ladder and the link-rate readers, the test whether a rate
-write settled the rate and whether the filter follows it, the gain-element and filter
-descriptors with the element-name check, the gain bound and the line naming a moved control
-value, the filter and coverage appliers, the test for a stop that arrived during the open,
-the reference-lock wait with the live predicate the waits default to, and the sensor sweep. A name a consumer
+the reference and timing writes, the subdevice-spec write, the unchanged-write test, the
+wire-format list, the read-back carrier and the tune test, the master-clock read taken as two
+calls, the clock a device fixed at the open, the rate ladder and the link-rate readers, the
+test whether a rate write settled the rate and whether the filter follows it, the
+gain-element and filter descriptors with the element-name check, the gain bound, the filter
+and coverage appliers, the test for a stop that arrived during the open, the reference-lock
+wait with the live predicate the waits default to, and the sensor sweep. A name a consumer
 calls on a block — `sampleRates`, `sampleRatesFor`, `optionIndexFor`, `probeTruth`,
 `enumerateDevices`, `describeControls`, `SensorSweep` — stays on it and forwards to the
 shared body.
@@ -24,7 +24,7 @@ shared body.
 **algorithm**
 The sink's drain is the block's own thread, blocking in `send()` at the sample rate, and what
 it places is a `tx_streamer` burst of CF32. The work call clips each sample into the queue in
-one pass, the only pass before the send, and a send reads the queue in place: the whole
+one pass, the only pass before the send, through the span form of `clipUnit`, and a send reads the queue in place: the whole
 contiguous span it holds, never across its end and at most 10 ms of samples at the rate in
 force in whole frames, one frame at the least. UHD cuts the span into frames itself. A send
 also ends at a sample tagged `gr:tx_eob = true` and stops short of a sample tagged `gr:tx_time`; the
@@ -38,17 +38,82 @@ its state. The SAMPLE_RATE descriptor of either block is the ladder of the maste
 wire format the block holds, anyInRange where the clock is programmable, and FREQUENCY is the
 tuner coverage the truth states. An unstarted block's controls property probes the unit, which
 opens it for the length of the probe. The transmit control surface is probed from the
-device, as the receive one is, by the one reader both blocks call with their own direction, and
-`setElementGain()` writes one element of a distributed gain. The connector control of either
-block, and the overall gain `setElementGain()` takes for an empty name in either block, write
-through their settings, `rx_antennae`, `tx_antennae`, `rx_gains` and `tx_gains`, and reach the
-device at the next settings sweep, so a replay of the settings map carries the value a control
-chose. Either block states its connector control where the unit names more than one connector,
+device, as the receive one is, by the one reader both blocks call with their own direction.
+Every value a host sets is a member of the block's Settings, written through `set()` or a
+settings message, and every descriptor names its setting in the setting's unit: a gain element
+`gain_elements` under its own name, `ANTENNA` `input` on the source or `output` on the sink
+with the connector names as its choices, `BANDWIDTH` `bandwidth` in hertz, and on
+the source `LO_OFFSET` `lo_offset` and `MASTER_CLOCK` `master_clock_rate` in hertz, `DC_CORR`
+`dc_offset_correction`, `IQ_CORR` `iq_balance_correction`, `DEVICE_TIME` `device_time`, and
+`WIRE_FORMAT`, `CLOCK_SOURCE` and `TIME_SOURCE` their settings with the option names as choices.
+The readings are Status members a host reads by `get()`, published and never assigned: the
+stream state, the loss counts, the transport, the filter as `current_bandwidth`, the unit's
+facts each under its own key (`device_model`, the motherboard's name alone, `serial`, the two
+versions, `frontend` and `link_speed`), and each device sensor under its own key (`ref_locked`,
+`gps_locked` and the other unit sensors, and per channel `lo_locked` and on the source `rssi`, a
+list in channel order, and every other sensor of the unit in one map, `board_sensors`, each entry
+its value and the unit UHD states beside it), each one fact: a lock a word of `locked`,
+`unlocked` and `unread`, `gpsdo` a word of `present`, `absent` and `unread`, a quantity a number
+in the unit its description states, a record the GPSDO gives as text. A sensor the unit does not
+state reads `unread`, NaN or an empty text, before the first sweep and on a unit that lacks it
+(`sink.uhd-a-sensor-the-unit-lacks-reads-unread`). A block never started reads every number of
+the unit NaN, `link_speed` among them, each word `unread` and both lists empty
+(`controls.uhd-a-block-never-started-reads-not-stated`,
+`sink.uhd-a-block-never-started-reads-not-stated`). UHD states each sensor's
+type, value and unit apart. A number goes out as a number. A sensor named only at run time
+carries its unit beside its number in `board_sensors`. Each reading holds the newest sweep: the
+cheap sensors each second, every sensor each tenth second. A start publishes every one as not
+stated at its entry, right behind its write of `starting` to `stream_state` and before the
+open, `lo_locked`
+and `rssi` the empty list and `board_sensors` empty, with `transport_depth`, `socket_buffer`
+and `current_bandwidth` NaN: a host that reads a block whose open waits or has failed reads
+NaN for each number, and a block started on another unit holds no reading of the
+unit before (`controls.uhd-a-start-that-fails-at-its-open-reads-not-stated`,
+`sink.uhd-a-start-that-fails-at-its-open-reads-not-stated`). Once the open has read the unit
+the start publishes `lo_locked` `unread` and `rssi` NaN for each running channel, until the
+first sweep: right behind the read in both blocks, the sink's ahead of its reference wait,
+so the publish precedes the sensor thread and writes over no sweep. The record an open reads holds the two lists the
+sweep enumerates, the motherboard's sensor names and those of the frontend of the first
+running channel (`mboardSensors`, `frontendSensors`, read under one guard in
+`readTruthInto()`, both empty where the unit refuses either), and whether the EEPROM names a
+GPSDO (`gpsdoNamed`). The description of that unit lists a sensor only where a list names it
+(`listsUnitSensor()` and `channelSensors()` in `Radio.hpp`): the two locks, `temp` and the
+GPSDO's five sensors by name, the four readings taken from the servo record with
+`gps_servo`, `gpsdo` where the motherboard lists a `gps_` sensor or the EEPROM names a
+GPSDO, and per channel `lo_locked` and `rssi` by the frontend's list. `time_last_pps` and
+`board_sensors` are always listed. Where the frontend lists no `rssi` (a WBX or an SBX lists
+its LO lock alone) or no `lo_locked` (a frontend with no sensor), the start, each sweep and
+the stop publish that key as the empty list (`ListedChannelSensors`, the blocks'
+`_rssiStated` and `_loLockStated`). Every other sensor the text leaves out reads its
+not-stated value from the start on, as every sweep publishes each key
+(`controls.uhd-a-unit-states-the-sensors-it-lists`, `sink.uhd-a-unit-states-the-sensors-it-lists`,
+`controls.uhd-a-frontend-without-rssi-states-and-reads-none`).
+Before an open the description lists every sensor a USRP may state, and a unit that lists
+them all reads the same text (`controls.uhd-an-unknown-model-keeps-the-familys-sensors`).
+The model says only what the list cannot (`modelSensors()` in `Radio.hpp`): `rssi` at a
+resolution of 0.25 dB on an AD936x, the five B2xx models, the B206mini among them under
+the name UHD gives it, and the frontend UHD names E3xx, since UHD names an E31x's
+motherboard after its host name, 1 dB elsewhere; and `temp` named the transceiver's on a
+B2xx (`controls.uhd-a-b2xx-states-the-sensors-of-its-model`,
+`sink.uhd-a-b2xx-states-the-sensors-of-its-model`). `rssi` and `lo_locked` are lists, and the details of each say that the list is empty until
+a start has read the unit and from a stop on, those of `rssi` that NaN in an entry is a
+channel not stated as well
+(`controls.uhd-a-frontend-without-rssi-states-and-reads-none`). A stop publishes what the entry of a start does, through the
+same function, `publishNotStated()`, which clears `_rssiStated` and `_loLockStated`: both
+lists are empty behind a run, behind a failed start and at a second stop; the
+source's accessor `analogBandwidthHz()` still answers the last width, for the surface of a
+stopped radio. The stream state, the counts and the unit's facts keep their values
+(`controls.uhd-a-stop-reads-not-stated`, `sink.uhd-a-stop-reads-not-stated`). Once an open has read
+the unit the check refuses what that unit does not take, from a domain the block keeps under a
+mutex of its own: an element or a source connector it does not name, a width off its filter
+range, an automatic gain mode on a frontend without one and a frequency outside its coverage
+under the LO offset, each in a call that changes it. Either block states its connector control where the unit names more than one connector,
 one option per name. The source's default is the connector in force, and a landed write moves it
 and sends the moved surface to the controls subscribers from the control thread; the sink's
-default is the connector the open found. Where the unit states a list, the source refuses an
-`rx_antennae` name outside it before any device call, names the listed ones on standard error and
-leaves the setting holding the refused name; a unit that states no list has the name written. Every read the shared reader makes but the
+default is the connector the open found, and the hook assigns the connector `chooseAntenna`
+picks. Where the unit states a list, the source refuses an `input` name outside it before
+any device call and the connector stays, and once an open has read the list the sink's check
+refuses an `output` name outside it alike; a unit that states no list has the name written. Every read the shared reader makes but the
 firmware and FPGA version pair is guarded alone, so a model that refuses one still states the
 rest: the range of the master clock and the clock in force, a filter range and the width in
 force, a list of sources and the source in force, and each gain element apart from the others.
@@ -64,11 +129,22 @@ streamer carries them: the first on `out` and the second on `out2`, an optional 
 stay unconnected. Both writers take every receive, so the two ports carry equal counts, and every
 tag the source places goes on both at the same sample. One channel starts at once; two start at
 one device time 0.1 s ahead, or 0.1 s past the whole second a pending pulse latch sets, because
-the device clock jumps to that second at the edge. The rate, the tune, the gain, the automatic
-gain mode, the filter and the two corrections go to every listed channel alike, since a B210's
-two receive chains share one local oscillator and one converter clock; `rx_antennae` names a
-connector per listed channel, and one name applies to all. The first channel answers every
-read-back, the truth record, the coverage and the sensors. A start refuses before the open a list
+the device clock jumps to that second at the edge. `frequency`, `gains`, `input`, `gain_mode`,
+`lo_offset`, `bandwidth` and the two corrections hold no entry or one per listed channel, each
+written to its channel, each element of `gain_elements` holds such a list, and the check refuses
+any other length; an empty list keeps the value held. The description states them inside each
+channel group, except on a read B200, B210, B200mini, B205mini or B206mini, where `frequency`,
+`lo_offset`, `bandwidth` and the two corrections stand under common and hold one entry, which
+every channel takes (`controls.uhd-a-b2xx-holds-one-filter-and-correction-for-the-direction`,
+`controls.uhd-a-b2xx-holds-one-lo-for-the-direction`). A B210's two receive chains share one
+local oscillator and one converter clock, so a tune of one moves the other. UHD's AD936x driver
+(its device source in UHD 4.11) sets the gain and the automatic gain per chain and the filter
+and the DC offset and IQ balance tracking per direction, which is why those take one entry
+there. On such a unit the check refuses a list of two or more entries in a call that changes
+it, and a start refuses a held list whose entries differ. Each channel's frequency and filter
+are read back and stated. The rate, `frequency_correction` and the clocks apply to the
+unit. `out2`'s `gr:frequency` tags carry the second channel's frequency.
+The first channel answers the surface, the truth record, the coverage and the sensors. A start refuses before the open a list
 of none or of three, a channel listed twice, and a connected `out2` with one channel listed, and
 after the open a channel the spec does not offer. The ladder for two channels shares the link
 between them and, on a radio with one continuous clock range, halves the top of that range:
@@ -78,9 +154,10 @@ port, the second. `in2` is connected exactly when two channels are listed: a sta
 connected `in2` with one channel and two channels with `in2` unconnected. One streamer carries
 both, every send taking the same samples of each from two queues that share their indices, and
 the queue byte bound is split between them. A burst tag on either input marks the burst on both
-channels. The rate, the tune, the gain and the filter go to every listed channel alike,
-`tx_antennae` names a connector per channel as `rx_antennae` does, and the first channel answers
-every read-back. Each transmit chain acknowledges an end of burst on its own, and the
+channels. `frequency`, `gains`, `output`, `lo_offset`, `bandwidth` and each element of
+`gain_elements` hold one entry per channel as on the source, `bandwidth` one entry under
+common on a read B2xx (`sink.uhd-a-b2xx-holds-one-lo-and-one-filter-for-the-direction`), and the rate goes
+to the unit. Each transmit chain acknowledges an end of burst on its own, and the
 asynchronous message names the chain, so with two channels an end counts as acknowledged once
 both chains have acknowledged it. Each chain also reports its own gaps, so a gap of a
 two-channel stream counts once per chain.
@@ -108,13 +185,19 @@ and the line naming the unit says the link rate is unknown and names that ceilin
 whose link UHD states carries the figure in the same line. The selector, its address and the
 transport it names decide nothing.
 
-The source's consumer thread drains the staged settings, receives and publishes. Each receive
+The source's consumer thread applies the settings, receives and publishes. Its settings hook
+writes the connector, the automatic gain mode, the gains, the filter, the corrections and the
+device time under the control mutex, assigns what the device took, and fails a key the device
+refuses once it has written the batch's earlier keys back; a batch of tune keys alone takes no
+lock. It posts each tune to the control thread and does not wait, and that thread publishes the
+frequency the tuner holds where it differs from the newest request, a refusal as the reason. Each receive
 lands in a reservation on the output edge and asks for whole frames of the streamer's own size,
-2040 samples on a B205mini and 363 on an N210: the room the edge has, capped at a quarter of the
+on a B205mini 2000 samples at 2 MS/s and 4086 from 4.087 MS/s up under the B2xx rule and 2040
+under UHD's own frame, and 363 on an N210: the room the edge has, capped at a quarter of the
 edge and at 20 ms of the rate in force, and never below one frame. Below one frame of room the
 thread waits on the graph's progress counter, which the reader moves when it takes samples, for
 at most the time the stream takes to fill half the edge and at most 0.1 s; it then applies
-staged settings and asks again. A receive of whole frames ends on a frame boundary, so each
+pending settings and asks again. A receive of whole frames ends on a frame boundary, so each
 receive carries the stamp of its own first sample. The cap at a quarter of the edge lets receives
 land while the reader takes the rest, and the thread then seldom waits for room. A receive of the
 whole edge leaves no room for the next until the reader has taken everything, and on a B205mini
@@ -133,8 +216,8 @@ shed count is added only when it is not zero,
 the shortfall test reads the clock only once the stream has delivered what its window holds at
 the rate or after a gap, and the time of the first sample, with its device-stamp conversion, is
 read only when the block emits timing tags; the wall clock is read only for a block with no
-device time. The frequency a landed tune holds is written back into the setting on this thread,
-the one thread that writes the block's settings. While the
+device time. The setting keeps the frequency set, and `current_frequency` states the tune a
+landed tune holds. While the
 stream runs, a frequency, a gain, an automatic gain mode and an antenna reach the device on a
 control thread of the block's own, one write at a time in the order given, the last write of
 a key replacing one not yet begun. The drain of the stopped stream at a stop ends on the stream's end-of-burst marker, on a receive that waits 50 ms and finds nothing,
@@ -145,23 +228,120 @@ teardown drained 9,305 samples on a B205mini and 3,092 on an N210, each ended by
 The source's receive thread and the sink's transmit thread take `thread_priority` and `cpu` where
 the caller sets them, at the thread's start: a priority above 0 and at most 1 asks for the
 real-time round-robin class at that fraction of its range, and a cpu of 0 or more pins the thread
-to that processor. Unset, the thread keeps the class and the processors the system gave it, the
-process's fast-core narrowing included. The system refuses the real-time class without
+to that processor. Unset, the thread keeps the class and the processors the system gave it. The system refuses the real-time class without
 `CAP_SYS_NICE` or an `RLIMIT_RTPRIO` above zero, and a processor outside the process's set; a
 refusal is a line on standard error and the start goes on. The control threads and the sink's
 asynchronous thread keep what the system gives them.
 
-The transport's depth is the caller's: the blocks pass `num_recv_frames`, `recv_buff_size` and the
-frame sizes through and choose none. The source's reading `rx_transport_depth`, beside
-`rx_overflows`, states the frames in use, the caller's or UHD 4.9's default for the kind the root
-of the property tree names (16 on a B2xx or a B100, 32 on an N2xx), the streamer's frame, and the
-time the frames hold at the rate in force, and for an N2xx the socket buffer UHD asks for, 50e6
-bytes on Linux. It reads "16 frames of 2040 samples, 0.531 ms at 61.44 MS/s, UHD's default" on a
-B205mini and "32 frames of 363 samples, 0.465 ms at 25 MS/s" with a socket buffer of 500 ms on an
-N210. An X3xx or an MPM device sizes its frames from the link and the socket buffer, and the
-reading then states the frame alone.
+The blocks pass `num_recv_frames`, `recv_buff_size` and the frame sizes through where the caller
+gives them, as a setting above zero or a key in the device string, each key on its own. Where the
+caller gives no `num_recv_frames`, the source asks UHD which units the address names before it
+opens one, and where every unit found is a B2xx (UHD's find answers `type=b200`) it adds the
+count from the B2xx rule, and the frame size too where the caller gives none; a count the caller
+gives leaves the frame to UHD (`b2xxRecvTransportFor` in `Device.hpp`). The kind comes from the
+unit and never from the text of the address: a serial alone, an empty string and a string a
+person typed all name a B2xx without a type key. Where the rule adds its keys it adds
+`type=b200` to an address that names no type, so the find UHD's open makes asks the B2xx driver
+alone: about 10 ms against 0.5 s for a serial alone on a B205mini, and the first sample of a
+source on a serial alone arrives 1.94 to 2.00 s after the start against 2.79 to 2.94 s. The rule
+holds 20 ms of every channel the stream carries, never fewer samples than UHD's own 16 frames of
+2040 in sc16 (4080 in sc8), in frames of a millisecond of samples up to the largest frame,
+16360 bytes; a frame size is a multiple of 8 and not of 512 bytes, so UHD takes it uncoerced on
+USB 2 and USB 3 alike. At 250 kS/s that is 131 frames of 250 samples, 131 ms; at 2 MS/s 20 frames
+of 2000; at 44 MS/s 216 frames of 4086. A given frame size keeps its size and the count holds
+20 ms of it. The frames never exceed 4 MiB, count times whole frame bytes, the count rounded down
+to fit (`kB2xxFramesMaxBytes`): above about 52 MS/s of samples in sc16 the depth is shorter than
+20 ms, 256 frames of 4086 samples, 17 ms, at 61.44 MS/s, and the reading states that depth. The
+frames come out of the Linux USB memory pool, `usbfs_memory_mb`, 16 MiB by default and shared by
+every device and process; 4 MiB a direction leaves one unit used in both directions at half the
+pool. An open the pool cannot hold fails as an open fails, where UHD's own 131 KB would open. A
+count the caller gives is not limited. A unit another block
+of the process opened first runs on that block's transport, and `transport_depth` then reads
+0. A B2xx frame carries one channel, so two channels share the frames.
+UHD's own 16 frames of 2040 samples hold 0.74 ms at 44 MS/s, and on a B205mini over USB 3 that
+transport shed samples in half of the minute runs at 44 MS/s and up while the receive loop never
+waited for room; 20 ms shed nothing. Every other unit keeps UHD's transport.
+The source's reading `transport_depth`, beside `overflows`, states the samples of one channel
+the frames in use hold: the open address's count or UHD 4.9's default for the kind the root of
+the property tree names (16 on a B2xx or a B100, 32 on an N2xx) times the streamer's frame.
+`socket_buffer` states the socket buffer UHD asks for on an N2xx, 50e6 bytes on Linux. It reads
+0 on a B2xx or a B100, whose USB transport has none, and NaN on a network unit whose buffer the
+block does not know, an X3xx or an MPM device. The time
+the frames hold is `transport_depth` over the rate in force, and the time the socket buffer
+holds is `socket_buffer` over the rate times the bytes a sample takes in the wire format. A host
+knows the rate and the wire format. The B2xx rule's 216 frames of 4086 samples hold 20.1 ms at
+44 MS/s on a B205mini, and an N210's 32 frames of 363 samples 0.465 ms at 25 MS/s beside a
+socket buffer of 500 ms in sc16, 4 bytes a sample. An X3xx or an MPM device sizes its frames
+from the link and the socket buffer, and `transport_depth` then reads NaN.
+
+The sink opens a B2xx with the send side of the same rule (`withB2xxTransport` with the
+transmit direction): where no `num_send_frames` is given, as a setting or a device-string
+key, it asks UHD which units the address names, and where every one is a B2xx it adds the count
+of `kB2xxSendDepthSeconds`, the receive rule's 20 ms, and, without a given `send_frame_size`,
+UHD's own frame of 8176 bytes, 2040 samples in sc16, under the same 4 MiB: 513 frames, 17 ms, at
+61.44 MS/s. UHD opens a given `send_frame_size` uncoerced, so the count is sized from that frame,
+never under UHD's own 16 frames of it unless 4 MiB holds fewer: 64 frames of 65536 bytes at
+61.44 MS/s. The receive keys
+decide nothing for the send, and a given key wins key by key as on the receive side. The frame
+stays UHD's because UHD 4.9 sizes the packets of every B2xx transmit stream of a process from
+the frame of the first, and a later frame smaller than that one overruns its buffers: the
+receive rule's 2 MS/s frame did so and corrupted the heap. A caller who gives a frame smaller
+than an earlier transmit stream's in the same process meets the same overrun. UHD's own send
+transport, 16 frames of 2040 samples, underran a B205mini 1 to 3 times a minute at 48 to
+61.44 MS/s with the sink's queue full; 64 frames of 4086 samples (4.3 ms) and 320 (21 ms)
+underran in no run from 44 to 61.44 MS/s, nor 128 frames of 2040 at 61.44 MS/s. The send count
+draws on the same `usbfs_memory_mb` pool as the receive count: 513 frames of 8176 bytes are
+4 MiB at 61.44 MS/s. The sink's
+readings `transport_depth` and `socket_buffer`, beside `underrun_events`, state its frames as
+the source's do, with UHD 4.9's 16 or 32 frames and an N2xx's 1 MiB
+send buffer as the defaults. A source and a sink sharing one unit run on the transport of
+whichever opened it first, so the other direction of that unit keeps UHD's own sizes: a source
+opened first leaves the sink 16 frames of 2040 samples, 0.53 ms at 61.44 MS/s, and the underruns
+those bring; a sink opened first leaves the source UHD's receive transport and the samples it
+sheds. Which block opens first follows the start order. The first opener adds no keys for the
+other direction, because they would take up to 4 MiB more of the USB memory pool from every user
+who only receives; a caller who uses one unit both ways gives the other direction's
+`num_recv_frames` or `num_send_frames` in the device string of the block that opens first.
+
+The reading `edge_waits` counts the receive loop's waits for room on the output edge since
+the start, `edge_wait_time` and `edge_wait_longest` the seconds they took and the longest, and
+`overflows_after_wait` the overflow reports that came after a wait.
+UHD returns an overflow report behind the frames it buffered before it, on the receive after the
+one that reached it, and a receive takes at most 20 ms of the rate, so the report a wait caused
+comes one or more receives late: it counts as after the wait while the receives since the wait
+have taken no more than twice what the transport's frames hold of one channel and one receive
+more. The socket buffer of a unit that has one is not counted, so the count there is a lower
+bound. The window is a span and not a cause. The device buffers samples of its own beyond the
+host's frames: on a B205mini at 61.44 MS/s under num_recv_frames=301 of 4086 samples a 1 s
+stall's report came 1247899 samples after the last wait in one run, 18013 past the frames. A
+stalled reader shows the waits and that count above zero; an overflow with no wait inside that
+window came while the edge had room.
 
 **guarantees**
+- The source and the sink each publish `radio`, their description, from the tables their check
+  and their hook read. The text changes only where an open reads a unit: a stop keeps the text
+  of the last unit read, and so does a start that fails before its read. The check and the
+  stopped hook keep that unit too, stopped-only keys included (channel count, master clock,
+  clock and time sources), and the hook lands snap values on it. The check tests a value against
+  that unit only in a call that changes it from what the hook last left, so a value held from
+  before the read stands beside calls on other keys; the start tests every held value against
+  the stated frequency range and the filter range UHD states, before it tunes
+  (`heldValuesRefusal()` in `Radio.hpp`,
+  `controls.uhd-a-held-value-is-tested-only-where-a-call-changes-it`). Every limit a read unit
+  states is the one UHD reports for it; no published figure cuts it. The stated `frequency`
+  range is the RF frontend's own (`statedFrequencyRanges()` in `Device.hpp`), and the check and
+  the start test the frontend's frequency, `frequency` plus the bounded `lo_offset`, against it
+  (`frontendRefusal()`, `controls.uhd-a-b205mini-states-and-takes-the-range-uhd-reports`).
+  A call that changes `subdev` is not held to the channel count of the old spec. Before any read
+  the text states no domain on `frequency`, `sample_rate`, `bandwidth` and `channels`, two channel
+  groups, and the check takes any value of the right type. After a `device_parameter` change the
+  check tests no unit at once, and the text follows at the next start, since core refuses a
+  publish from the settings hook. A filter write on a running block refreshes the coverage the
+  check tests.
+  The clock and time source in force are not published again: `clock_source` and
+  `time_source` state what was asked, and the lock sensors (`ref_locked`, `mimo_locked`,
+  `gps_locked`) state the result. The frequency's domain
+  is the coverage at the rate in force, scaled by the correction and cut by the LO offset.
 - A retune never stops the receive, whether or not a program subscribes to `controls`: the
   consumer thread reads the control surface without waiting for the tune. A B205mini tune
   takes about 100 ms, which the device cannot buffer at 2 MS/s. The frequency tag goes on the
@@ -175,18 +355,37 @@ reading then states the frame alone.
   32 MHz, and that fraction is no shed. A shed the stamps measure that no overflow or lost
   packet recorded is marked with the cause `missing samples`, or `retune` while a tune is open.
 - A USRP has no register for a frequency correction, so the block pre-compensates one on
-  transmit as well as on receive.
+  transmit as well as on receive. The correction scales the tune and does not correct the
+  sample rate. On a running source or sink, a correction change beside an empty `frequency`
+  retunes the tune in force.
 - Opening a USRP raises whenever no unit answers the address, and so does parsing an address a
   device string cannot hold, so a start whose open failed is the ordinary start of a transmit
   graph with no radio attached.
-- A USRP states one overall gain range and distributes it across the elements itself. Either
-  block bounds an overall gain to that range and writes the bounded gain back into `rx_gains` or
-  `tx_gains` on the thread that drains its settings, as it writes a refused center back into
-  `frequency`. The source's control thread writes the bounded gain to the device.
+- A USRP states one overall gain range and distributes it across the elements itself, and an
+  element write moves the overall gain: on a B2xx, whose chain has one element, the two are one
+  value. Either block bounds each gain to its range, and after any gain write of its hook
+  assigns both `gains` and the element map from what the device reads back; at the open the
+  settings keep the values set. The write-back of a failed batch assigns both their values from old and
+  publishes nothing, so `get()` after it answers the gains before the batch. A block holding
+  no device keeps the bounded values. An element write leaves no overall gain in force, so the
+  same overall gain asked after one is written again, and a gain write refused on a later
+  channel is written back on every channel.
 - A start on a clock source other than internal waits up to 1.5 s for the reference to lock
   before the stream begins, in either direction, and says whether it locked; a reference that
   never locks costs the whole wait and the stream starts anyway. A stop made during the sink's
-  wait ends it within one poll, the start then builds no streamer and starts no thread.
+  wait ends it within one poll, the start then builds no streamer and starts no thread. The
+  source's start keeps the handle `multi_usrp::make` returns in a local, takes `_startMutex`,
+  tests for a stop (`stopArrivedInStart()`) and only then stores the handle in `_usrp` under
+  `_ctrlMutex`; a stop ahead of the test has the start release the handle it opened and write
+  `stopped`. The start holds the mutex through its write of `streaming`; `stop()` raises
+  `_stopping` and passes the mutex ahead of its teardown (`passStartInItsLastSteps()`), so a
+  stop from the open on waits for the start and writes the last word, and a stop inside the
+  source's reference wait ends it within one poll. No device-free case runs the start's hold,
+  since the open is UHD's own (`controls.uhd-a-stop-waits-for-a-start-behind-its-open` holds
+  the stop's side).
+  The source takes `_startMutex` ahead of `_teardownMutex`, `_sensorMutex` and `_ctrlMutex`.
+  The sink's teardown takes `_startMutex` under `_teardownMutex`, and its start takes it
+  twice, around the reference wait and in `stateStreaming()` around its write of `streaming`.
 - A stop hands the streamer and the device to a releasing thread and returns without waiting
   for the release, which costs 1147 ms on an N210 and 16 ms on a B205mini. A source start that
   fails after its open, a thread the system refuses included, joins its control thread and
@@ -199,9 +398,9 @@ reading then states the frame alone.
   at exit, ahead of the vendor library's own teardown. A source and a sink sharing one unit each hand their references
   over, and the unit is released once, after both.
 - Both blocks read the device's own sensors through one sweep: the motherboard's under the
-  names the unit gives them, and their own frontend's, a transmit frontend's under `tx_` ids,
-  because the two frontends of one unit name their synthesizer locks alike. A graph that
-  transmits alone sees the reference lock and `tx_lo_locked`. A lock reading counts as failed
+  names the unit gives them, and their own frontend's, each block its own
+  direction's alone, because the two frontends of one unit name their synthesizer locks alike. A graph that
+  transmits alone sees the reference lock and the transmit `lo_locked`. A lock reading counts as failed
   only where the selection in force uses it: `ref_locked` on a clock source other than
   internal, `mimo_locked` on a MIMO clock or time source. A reading that does not apply is
   published as the device states it, marked good and kept off the glance rows. The lock
@@ -210,11 +409,12 @@ reading then states the frame alone.
   find the cheap ones, about 1 s on an N210 with a GPSDO, whose `gps_time` waits for the next
   time sentence: the receive block in its start on an idle device, keeping a read of up to
   5 ms, and the sink at its first sweep, outside its control mutex and beside a streaming
-  drain, keeping a read of up to 50 ms. A transmit start costs the reference wait where one
+  drain, keeping a read of up to 50 ms, on its sensor thread. A transmit start costs the reference wait where one
   applies and nothing for the sensors.
-- A GPSDO that publishes a `gps_servo` record has three readings parsed from it beside the
-  record in a whole sweep: `gps_servo_state`, the servo state with the health word, good where
-  the health word is zero; `gps_phase_offset` in ns; and `gps_servo_tracking` in seconds. A
+- A GPSDO that publishes a `gps_servo` record has four readings parsed from it beside the
+  record in a whole sweep: `gps_servo_state`, the servo state, and `gps_servo_health`, the
+  health word, both good where the health word is zero and both numbers with no unit, the
+  eighth and ninth field of the record as UHD passes it on; `gps_phase_offset` in ns; and `gps_servo_tracking` in seconds. A
   record that is not nine fields led by a date adds none. `gps_locked` reads true within
   seconds of the oscillator's boot, so these say whether its warm-up is over: the B210's
   LC_XO reads state 0 and health 0x28 for tens of seconds after a boot, state 2 and 0x8 as it
@@ -226,8 +426,8 @@ reading then states the frame alone.
   not identify the unit. The mark stays until the unit is power-cycled, and every open until
   then publishes no GPS sensor and offers `gpsdo` as neither a clock nor a time source. Where
   the enumeration succeeds, the unit's EEPROM names a GPSDO and the open published no `gps_`
-  sensor, the enumeration says so on standard error and both blocks publish a failed `gpsdo`
-  reading in both sweeps, whose id a caller looking for `gps_` readings does not take for a
+  sensor, the enumeration says so on standard error and both blocks publish `gpsdo` `absent`,
+  marked failed, in both sweeps, whose id a caller looking for `gps_` readings does not take for a
   GPS sensor. The same state follows a search the GPSDO did not answer and an EEPROM naming a
   GPSDO the unit does not carry, and the line and the reading name the power cycle only for
   an open at which UHD logged no GPSDO detection.
@@ -260,7 +460,9 @@ reading then states the frame alone.
 - A USRP states its coverage as the tuner's range widened by half the analog filter, within the
   digital converter's reach, and UHD clips a request outside it to the nearest edge. A B205mini's
   tuner stops at 50 MHz, and at 2 MS/s it reaches 49 MHz on the 2 MHz filter a block writes and
-  34 MHz on the 56 MHz filter it comes up with. Both blocks test a tune against the coverage read
+  34 MHz on the 56 MHz filter it comes up with. The coverage follows the rate and the filter, so
+  the description, the surface, the check and the start state the frontend's own range, 50 MHz
+  to 6 GHz on a B205mini, which does not; the appliers still test a tune against the coverage. Both blocks test a tune against the coverage read
   at the rate and the filter in force, read it again after a filter write, and state it in the
   truth record; the probe writes the rate and the filter the block will write before it reads.
 - Each block's `lo_offset` setting, in hertz, tunes the RF frontend that far from the center
@@ -283,10 +485,18 @@ reading then states the frame alone.
   `lo_offset` retunes a running block: the sink in its settings hook, the source on its control
   thread. Each source retune carries the setting's offset with the center. A tune the coverage
   or the device refuses leaves the offset in force where it was, and a refused source retune
-  leaves the request the control paths retune from where it was. The source's `LO_OFFSET`
-  descriptor defaults to the offset in force. The `LO_OFFSET` control, in MHz, retunes at once
-  and answers false for a refused tune. It writes the offset it took into `lo_offset`, and a
-  later settings sweep tunes under that offset.
+  leaves the request the control paths retune from where it was and states the values in
+  force in `current_frequency` and `current_lo_offset` with the refusal as the reason; a
+  retune taken states them with the tune in force as the reason where the figure the device
+  gives lies further than `kReadingToleranceHz` (0.5 Hz) from the request. The source's
+  `current_lo_offset` is the RF LO's distance from the center: the tune result's
+  `actual_rf_freq` minus `get_rx_freq`, per channel. UHD lands the frontend on its
+  synthesizer's grid and the DSP makes up the rest. On a B205mini at 433,920,123 Hz the
+  distance is -0.16 Hz with no offset set and 499,999.66 Hz with 500 kHz set, and the rate held
+  for 2.4, 3.2 and 3.333 MS/s lies 7.5 mHz to 0.32 Hz from the rate set; within the tolerance
+  none of them carries a reason. The source's `LO_OFFSET`
+  descriptor defaults to the offset in force and names `lo_offset` in hertz. A tune the sink's
+  hook cannot make fails the key that moved it.
 - The transmit queue's floor is the larger of eight of the streamer's own maximum send and
   4096 samples. The floor binds at and below four times that floor, which is 65280 S/s for a
   B205mini's 2040 samples and 16384 S/s for a streamer whose eight sends stay under 4096; a
@@ -334,21 +544,24 @@ reading then states the frame alone.
   arriving during the stop answers for that earlier burst alone. The wait is bounded by the
   play-out of what the device can hold: the `send_buff_size` the open address states, which
   an N-series takes as its flow-control window, and 1 MiB where it states none, about a second
-  at 250 kS/s in sc16. UHD states no device transmit buffer in its property tree or on a
+  at 250 kS/s in sc16, plus the host's send frames where the address the device was opened
+  with states their count and size, as the B2xx rule does: 4 MiB at 61.44 MS/s. UHD states no device transmit buffer in its property tree or on a
   streamer. The block states whether the acknowledgment came or the end could not be
   placed at all, and a stop that gave up or left the carrier up states what the device can
   still hold as a bound beside the counts.
-- The USRP source and sink read their non-gain controls back through `controlValue`.
-- `sample_rate`, `master_clock_rate`, `clock_source`, `time_source`, `wire_format` and
-  `channels` are fixed for a run, in both blocks. A settings write of any of them while the
-  block runs is refused: the setting returns to the value the start left, leaves the pass and
-  its forward, and is named on standard error. A write while the block is stopped is taken and
-  applies at the next start. The source's `WIRE_FORMAT`, `CLOCK_SOURCE`, `TIME_SOURCE` and
-  `MASTER_CLOCK` state that they apply at the start. A write of one of them to a running source
-  answers true and writes nothing where the value is the one in force, and is refused and named
-  otherwise; for `MASTER_CLOCK` the automatic entry is the value in force where
-  `master_clock_rate` asked for UHD's choice. Every other control of either block applies in
-  the running stream.
+- `device_parameter`, `sample_rate`, `master_clock_rate`, `clock_source`, `time_source`,
+  `wire_format`, `channels`, `subdev`, the transport sizes, the thread placement and the sink's
+  queue sizes carry `gr::StoppedOnly` in both blocks, so the core refuses a write of any of them
+  while the block runs, and a write while it is stopped applies at the next start. A stop clears
+  the unit's domain the check reads, which the next open reads again. A source batch carrying a
+  gain, the gain mode, a connector, the filter or a correction waits on the consumer thread
+  behind a tune in flight, about 100 ms on a B205mini. The
+  source's `WIRE_FORMAT`, `CLOCK_SOURCE`, `TIME_SOURCE` and `MASTER_CLOCK` state that they
+  apply at the start. Every other setting of either block applies in the running stream.
+- A start writes every setting, publishes each value the device took that differs from the
+  value set (the rate, the tune, a bounded gain, the filter width, the sink's connector pick),
+  and fails with the reason for a value the device refuses: a connector off the unit's list, a
+  tune outside the coverage, an automatic gain mode on a frontend without one.
 - Each start compares what the device runs, once the streamer exists, with what the block
   asked for: the clock source, the time source, the master clock and the rate. A value other
   than the one asked fails the start, with one message naming each such setting, the value
@@ -359,11 +572,10 @@ reading then states the frame alone.
   for them.
 - The truth records whether the master clock range UHD states is one continuous span: a
   single sub-range whose start is below its stop. On such a radio `MASTER_CLOCK` is
-  `anyInRange`, with `min` and `max` the span in MHz, and a clock between two entries is
-  written as it stands. Separate clocks or one sub-range of a single point leave it false, and
-  the list then takes its entries alone: the bound refuses any other value, names the entries
-  on standard error and moves nothing onto an entry, so a clock stored under another radio is
-  never written as the nearest clock of this one.
+  `anyInRange`, with `min` and `max` the span in hertz, and a host writes any clock inside the
+  span as it stands, above the last entry included. Separate clocks or one sub-range of a
+  single point leave it false, and `min` and `max` are then the ends of the list, inside which
+  a host writes a clock as it stands.
 - A radio that states separate clocks is offered those clocks, and each joins the rate offer as
   the rate it reaches at decimation 1, cut at a link ceiling UHD states. A span is offered the
   picks inside it: 5 to 61.44 MHz for a B2xx or an E3xx converter, and above that the clocks UHD
@@ -438,10 +650,10 @@ reading then states the frame alone.
   the manual's: 122.88 and 125 MHz and a 200 MHz legacy clock. A TwinRX behind a channel other
   than the one read is not seen. The table is a copy of UHD's facts and drifts where a later UHD
   changes them; a clock it offers that the UHD in use refuses fails the next open.
-- The device list asks libuhd with the empty hint, or with `use_dpdk=1` where the caller asks
-  for DPDK or `CAPTURE_UHD_USE_DPDK` is on in the environment. UHD 4.9.0 starts DPDK for an
-  MPM device or an X3xx over Ethernet only for a hint that carries the key, so a radio reached
-  only through DPDK is listed only then. No search filters a unit on the key.
+- The device list asks libuhd with the empty hint. UHD 4.9.0 starts DPDK for an MPM device or
+  an X3xx over Ethernet only for a hint that carries `use_dpdk`, so a radio reached only through
+  DPDK is not listed. A `device_parameter` that carries `use_dpdk=1` opens such a radio: the
+  open passes every key to libuhd.
 
 **fails**
 UHD's transport teardown raises `uhd::exception` for a device that has gone. The teardown
@@ -457,13 +669,12 @@ daughterboard while the other keeps them under the converter core.
 A full sensor sweep waits on a disciplined oscillator's serial link for most of a second. The
 scheduler answers a property message on the worker that runs the block, between two of its work
 calls, so a sweep made there stops delivery for its length: on an N210 with a GPSDO at 10 MS/s,
-0.1 to 0.8 s per full sweep, with no sample lost. The receive block therefore answers the
-`sensors` property from a cache and sweeps on a thread of its own, the kind each request asks
-for landing for a later request. Every sweep merges into the cache by id, and an answer of
-either kind carries every reading the cache holds. A full answer carries the newest lock
-readings a brief sweep brought, and a brief answer carries the epoch time the last full sweep
-read. Asked every second, a full sweep every fourth request, the stream kept every sample, and
-no delivery gap reached 5 ms (`uhd.sensor-sweep-beside-a-stream`). The transmit block sweeps on the worker. The transmit
+0.1 to 0.8 s per full sweep, with no sample lost. Each block therefore sweeps on a thread of
+its own, which its streaming thread asks for a brief sweep each second and a full one each tenth
+second. Every sweep merges into one held set by id, so the sensor keys carry the
+newest lock readings a brief sweep brought beside the epoch time the last full sweep read. With the
+readings asked every second and a full sweep every fourth request, the stream kept
+every sample, and no delivery gap reached 5 ms (`uhd.sensor-sweep-beside-a-stream`). The transmit
 queue at 61.44 MS/s is 128 MiB of CF32, and a start at a lower rate replaces the storage,
 which gives that memory back.
 

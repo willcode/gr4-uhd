@@ -15,6 +15,8 @@
 #include <boost/ut.hpp>
 
 #include <algorithm>
+#include <concepts>
+#include <type_traits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -55,34 +57,21 @@ inline void expectRateAndFrequency(const std::vector<ControlDesc>& surface, cons
     expect(spans) << who << ": the spans where there are several, and none for one";
 }
 
-// The readings a block's sensors property answers with, asked on the case's own thread.
-template <typename Block>
-std::vector<SensorReading> sensorsAnswer(Block& blk) {
-    gr::Message request;
-    request.cmd      = gr::message::Command::Get;
-    request.endpoint = property::kSensors;
-    const auto reply = answerControlProperty(blk, property::kSensors, std::move(request));
-    return reply.has_value() && reply->data.has_value() ? sensorsFromReply(*reply->data) : std::vector<SensorReading>{};
-}
-
-/*| contract: a block whose device is down answers its sensors with its stream state alone,
-        under the id of its direction, in the word given, not good and on a glance row.
+/*| contract: a block whose device is down states its stream state, in the word given, as a
+        Status value a host reads through get() under stream_state.
 */
 template <typename Block>
 void expectStreamStateAlone(Block& blk, std::string_view word, std::string_view who) {
     using namespace boost::ut;
-    const auto readings = sensorsAnswer(blk);
-    expect(fatal(readings.size() == 1UZ)) << who << ": the sensors answer the stream state alone";
-    const SensorReading& state = readings.front();
-    expect(state.id == (detail::TransmitBlock<Block> ? kTxStreamStateReading : kStreamStateReading)) << who << ": under the id of its direction";
-    expect(state.value == word && !state.good && state.brief) << who << ": reads " << word << ", not good, on a glance row; it reads " << state.value;
+    const auto state = blk.get(kStreamStateSensor);
+    expect(fatal(state.has_value())) << who << ": states its stream state";
+    expect(state->value.value_or(std::string{}) == word) << who << ": reads " << word << "; it reads " << state->value.value_or(std::string{});
 }
 
 /*| contract: the family states GAIN_MODE where present is true: a toggle that is not a gain,
-        whose default is the mode the context holds. A control write of it on an unstarted
-        block stages gain_mode, and the surface the block answers next carries the staged mode.
-        A family with present false states it in no surface, refuses the write and stages
-        nothing.
+        whose default is the mode the context holds. A set() of gain_mode on an unstarted block,
+        a list of one entry on a block that holds it per channel, holds the mode, get() answers it, and the surface the block answers next carries it. A
+        family with present false states it in no surface.
 */
 template <typename Block>
 void expectGainMode(bool present, std::string_view who) {
@@ -98,75 +87,37 @@ void expectGainMode(bool present, std::string_view who) {
             expect(mode->kind == 2 && !mode->isGain && mode->defValue == (on ? 1.0 : 0.0)) << who << ": a toggle and not a gain, at the mode the context holds";
         }
     }
+    if (!present) {
+        return;
+    }
 
     gr::BlockWrapper<Block> model;
     model.init(std::make_shared<gr::Sequence>());
-    auto&       blk = model.blockRef();
-    gr::Message write;
-    write.cmd          = gr::message::Command::Set;
-    write.endpoint     = property::kControl;
-    write.data         = gr::property_map{{"id", std::string(kGainModeControl)}, {"value", 1.0}};
-    const auto reply   = answerControlProperty(blk, property::kControl, std::move(write));
-    const auto staged  = blk.settings().stagedParameters();
-    const auto* held   = detail::field(staged, "gain_mode");
-    const bool  stages = held != nullptr && detail::numberIn(*held).value_or(0.0) == 1.0;
-    if (!present) {
-        expect(reply.has_value() && !reply->data.has_value() && reply->data.error().message.find("no control") != std::string::npos) << who << ": the write is refused as an id the surface does not state";
-        expect(held == nullptr) << who << ": and stages nothing";
-        return;
+    auto&      blk  = model.blockRef();
+    // A block that holds the mode per channel takes a list of one entry, its one listed channel's.
+    constexpr bool perChannel = [] {
+        if constexpr (requires(typename Block::Settings& s) { s.gain_mode.value; }) {
+            return std::same_as<std::remove_cvref_t<decltype(std::declval<typename Block::Settings&>().gain_mode.value)>, std::vector<bool>>;
+        } else {
+            return false;
+        }
+    }();
+    const auto     took       = perChannel ? blk.set(gr::property_map{{"gain_mode", std::vector<bool>{true}}}) : blk.set(gr::property_map{{"gain_mode", true}});
+    expect(fatal(took.has_value())) << who << ": the mode is set before any start";
+    if constexpr (perChannel) {
+        const auto held = blk.template get<std::vector<bool>>("gain_mode");
+        expect(held.has_value() && *held == std::vector<bool>{true}) << who << ": and get() answers it";
+    } else {
+        const auto held = blk.get("gain_mode");
+        expect(held.has_value() && held->value.value_or(false)) << who << ": and get() answers it";
     }
-    expect(fatal(reply.has_value() && reply->data.has_value())) << who << ": the write is answered before any start";
-    expect(detail::numberField(*reply->data, "value", -1.0) == 1.0 && !detail::flagField(*reply->data, "read_back", true)) << who << ": with the staged mode, not read back";
-    expect(stages) << who << ": as the gain_mode setting, staged for the start";
     gr::Message ask;
-    ask.cmd              = gr::message::Command::Get;
-    ask.endpoint         = property::kControls;
-    const auto answered  = answerControlProperty(blk, property::kControls, std::move(ask));
-    const auto surface   = answered.has_value() && answered->data.has_value() ? controlsFromReply(*answered->data) : std::vector<ControlDesc>{};
-    const auto mode      = descriptorOf(surface, kGainModeControl);
-    expect(mode.has_value() && mode->defValue == 1.0) << who << ": and the next surface states the staged mode";
+    ask.cmd             = gr::message::Command::Get;
+    ask.endpoint        = property::kControls;
+    const auto answered = answerControlProperty(blk, property::kControls, std::move(ask));
+    const auto surface  = answered.has_value() && answered->data.has_value() ? controlsFromReply(*answered->data) : std::vector<ControlDesc>{};
+    const auto mode     = descriptorOf(surface, kGainModeControl);
+    expect(mode.has_value() && mode->defValue == 1.0) << who << ": and the next surface states the mode set";
 }
-
-/*| role: a block asked through its model's two message ports on the case's own thread, with
-        no scheduler, as a program that holds no block type asks a block it has not started.
-    contract: ask() writes one request to the block's message input, has the block process its
-        messages, and answers the reply written for that request, or nothing where none was.
-*/
-class DirectAsker {
-public:
-    explicit DirectAsker(gr::BlockModel& block) : _block(block) {
-        _connected = _block.msgOut->connect(_replies).has_value() && _requests.connect(*_block.msgIn).has_value();
-    }
-
-    [[nodiscard]] bool connected() const { return _connected; }
-
-    std::optional<gr::Message> ask(gr::message::Command cmd, std::string_view endpoint, gr::property_map data, std::string client = "case") {
-        gr::Message request;
-        request.cmd             = cmd;
-        request.endpoint        = std::string(endpoint);
-        request.clientRequestID = client;
-        request.data            = std::move(data);
-        {
-            auto span = _requests.streamWriter().template reserve<gr::SpanReleasePolicy::ProcessAll>(1UZ);
-            span[0]   = std::move(request);
-        }
-        _block.processScheduledMessages();
-        auto                       replies = _replies.streamReader().get();
-        std::optional<gr::Message> found;
-        for (const gr::Message& m : replies) {
-            if (m.endpoint == endpoint && m.clientRequestID == client) {
-                found = m;
-            }
-        }
-        std::ignore = replies.consume(replies.size());
-        return found;
-    }
-
-private:
-    gr::BlockModel& _block;
-    gr::MsgPortOut  _requests;
-    gr::MsgPortIn   _replies;
-    bool            _connected = false;
-};
 
 } // namespace capture::test
