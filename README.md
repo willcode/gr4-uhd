@@ -162,9 +162,9 @@ A descriptor carries `id`, `label`, `unit`, `kind`, `min`, `max`, `step`,
 `default`, `options`, `is_gain`, `applies_at`, `setting`, `element` and
 `choices` among its keys.
 `applies_at` is `runtime` for a write the running stream takes and `start`
-for one the device takes at the next start: the source's `WIRE_FORMAT`,
-`CLOCK_SOURCE`, `TIME_SOURCE` and `MASTER_CLOCK`, whose settings change only
-while the block is stopped. `capture/common/Properties.hpp` holds the
+for one the device takes at the next start: `SAMPLE_RATE` on both blocks and
+the source's `WIRE_FORMAT`, `CLOCK_SOURCE`, `TIME_SOURCE` and `MASTER_CLOCK`,
+whose settings change only while the block is stopped. `capture/common/Properties.hpp` holds the
 functions that read and write these maps.
 
 ## The discovery library

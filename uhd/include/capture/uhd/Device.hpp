@@ -1509,8 +1509,10 @@ inline std::vector<double> sampleRatesFor(const DeviceTruth& truth, std::string_
         takes every rate from the slowest clock over the deepest decimation to the fastest
         clock or the link ceiling, and the list is anyInRange over that span. The
         frequencies are the ones statedFrequencyRanges() gives. A truth that states no
-        coverage adds no FREQUENCY.
-    verified-by: controls.uhd-states-its-rate-and-frequency-from-the-truth
+        coverage adds no FREQUENCY. SAMPLE_RATE states the start, since sample_rate
+        carries gr::StoppedOnly in both blocks.
+    verified-by: controls.uhd-states-its-rate-and-frequency-from-the-truth,
+        controls.uhd-states-when-each-control-applies
 */
 inline void appendLadderAndCoverage(std::vector<ControlDesc>& out, const DeviceTruth& truth, double clockInForceHz, std::string_view wireFormat, double defaultRateHz, double defaultFrequencyHz, std::size_t channels = 1UZ) {
     const DeviceTruth                         t      = channelTruthFor(ladderTruthFor(truth, clockInForceHz), channels);
@@ -1521,6 +1523,11 @@ inline void appendLadderAndCoverage(std::vector<ControlDesc>& out, const DeviceT
         span             = std::pair{t.mclkMinHz / static_cast<double>(kMaxDecimation), top};
     }
     appendRateAndFrequency(out, sampleRatesFor(t, format), defaultRateHz, span, statedFrequencyRanges(t, t.freqRanges), defaultFrequencyHz, true);
+    for (ControlDesc& c : out) {
+        if (c.id == kSampleRateControl) {
+            c.appliesAt = AppliesAt::Start;
+        }
+    }
 }
 
 /*| contract: the master clock the ladder is cut from once a device is open: the clock the device

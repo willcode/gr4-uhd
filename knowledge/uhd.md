@@ -555,9 +555,10 @@ window came while the edge had room.
   while the block runs, and a write while it is stopped applies at the next start. A stop clears
   the unit's domain the check reads, which the next open reads again. A source batch carrying a
   gain, the gain mode, a connector, the filter or a correction waits on the consumer thread
-  behind a tune in flight, about 100 ms on a B205mini. The
-  source's `WIRE_FORMAT`, `CLOCK_SOURCE`, `TIME_SOURCE` and `MASTER_CLOCK` state that they
-  apply at the start. Every other setting of either block applies in the running stream.
+  behind a tune in flight, about 100 ms on a B205mini.
+  `SAMPLE_RATE` on either block and the source's `WIRE_FORMAT`, `CLOCK_SOURCE`, `TIME_SOURCE`
+  and `MASTER_CLOCK` state that they apply at the start. Every other descriptor of either block
+  states `runtime`.
 - A start writes every setting, publishes each value the device took that differs from the
   value set (the rate, the tune, a bounded gain, the filter width, the sink's connector pick),
   and fails with the reason for a value the device refuses: a connector off the unit's list, a

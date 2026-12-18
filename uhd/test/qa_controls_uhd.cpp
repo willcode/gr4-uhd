@@ -1175,11 +1175,12 @@ int main(int argc, char** argv) {
         const capture::TruthContext ctx{.deviceParams = {}, .sampleRate = 2.0e6, .centerFreq = 100.0e6};
         const auto                  surface = capture::uhd::Source::describeControls(t, ctx, 2.0e6);
 
-        /*| frame: the four settings the start alone reads that a control reaches: the
-                reference and timing selections are written before the stream is configured,
-                the wire format when the streamer is built, and the converter clock as a key of
-                the address the device is opened with. */
-        const std::set<std::string> atStart{"CLOCK_SOURCE", "TIME_SOURCE", "WIRE_FORMAT", "MASTER_CLOCK"};
+        /*| frame: the five settings the start alone reads that a control reaches: the rate
+                is written once the device is open, ahead of every other setting, the
+                reference and timing selections before the stream is configured, the wire
+                format when the streamer is built, and the converter clock as a key of the
+                address the device is opened with. */
+        const std::set<std::string> atStart{"CLOCK_SOURCE", "TIME_SOURCE", "WIRE_FORMAT", "MASTER_CLOCK", "SAMPLE_RATE"};
         std::set<std::string>       stated;
         for (const auto& c : surface) {
             stated.insert(c.id);
@@ -1193,13 +1194,15 @@ int main(int argc, char** argv) {
             expect(stated.contains(id)) << "and " << id << ", which a running stream takes";
         }
 
-        // The transmit surface holds no control that waits for a start.
+        // The transmit surface holds one control that waits for a start, the rate.
         capture::uhd::DeviceTruth tx = t;
         tx.antennas                  = {"TX/RX", "CAL"};
         tx.antenna                   = "TX/RX";
-        for (const auto& c : capture::uhd::Sink::describeControls(tx, ctx, 2.0e6)) {
-            expect(c.appliesAt == capture::AppliesAt::Runtime) << c.id << " on the sink takes its write in the running stream";
+        const auto sinkSurface = capture::uhd::Sink::describeControls(tx, ctx, 2.0e6);
+        for (const auto& c : sinkSurface) {
+            expect((c.appliesAt == capture::AppliesAt::Start) == (c.id == capture::kSampleRateControl)) << c.id << " on the sink states the start for the rate alone";
         }
+        expect(capture::test::descriptorOf(sinkSurface, capture::kSampleRateControl).has_value()) << "the sink surface offers SAMPLE_RATE";
     });
 
     cases("controls.uhd-reference-selection-comes-from-the-device-list", [] {

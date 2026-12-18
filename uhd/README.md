@@ -89,10 +89,10 @@ takes:
 `wire_format` and `channels` change only while the block is stopped, in both
 blocks: the core refuses a write of any of them while the block runs, and the
 next start applies a write made while it is stopped. The descriptors of
-`WIRE_FORMAT`, `CLOCK_SOURCE`, `TIME_SOURCE` and `MASTER_CLOCK` state
-`applies_at` `start`; `SAMPLE_RATE` states `runtime`. Every other setting
-applies in the running stream. A list control whose entries are separate
-points takes an entry alone.
+`SAMPLE_RATE`, `WIRE_FORMAT`, `CLOCK_SOURCE`, `TIME_SOURCE` and
+`MASTER_CLOCK` state `applies_at` `start`. Every other descriptor states
+`runtime`. A list control whose entries are separate points takes an entry
+alone.
 
 Once an open has read the unit, the check refuses a value the unit does not
 take before any device call: an element or a connector it does not name, a
