@@ -4,8 +4,18 @@
 USRP blocks for GNU Radio 4 over UHD. The package builds a block library that
 GNU Radio 4 loads as a plugin, with two blocks:
 
-- `capture::uhd::Source` receives complex samples from a USRP.
+- `capture::uhd::Source<T>` receives complex samples from a USRP.
 - `capture::uhd::Sink` transmits complex samples through a USRP.
+
+The source comes in two sample types:
+
+- `capture::uhd::Source<complex<float32>>`, full scale 1.0
+- `capture::uhd::Source<complex<int16>>`, full scale 32768
+
+A graph file always names the sample type; `capture::uhd::Source` alone names
+no block. A C++ program writes `capture::uhd::Source<std::complex<float>>` or
+`capture::uhd::Source<std::complex<std::int16_t>>`. `uhd/README.md` states
+what each holds.
 
 It also builds a small discovery library that lists the attached USRPs and
 states the control surface of one of them, for a program that holds no block
@@ -59,7 +69,8 @@ directory:
 
 ```sh
 grinfo blocks --plugin-dir build/lib/gnuradio-4/plugins
-grinfo block capture::uhd::Source --plugin-dir build/lib/gnuradio-4/plugins
+grinfo block 'capture::uhd::Source<complex<float32>>' \
+       --plugin-dir build/lib/gnuradio-4/plugins
 ```
 
 `GNURADIO4_PLUGIN_DIRECTORIES` names the same directory for every tool. The
@@ -79,7 +90,7 @@ A receive graph for `rungraph`:
 
 ```yaml
 blocks:
-  - id: capture::uhd::Source
+  - id: capture::uhd::Source<complex<float32>>
     parameters:
       name: src
       device_parameter: addr=192.168.10.2

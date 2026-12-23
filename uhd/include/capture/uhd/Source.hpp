@@ -67,6 +67,18 @@ namespace capture::uhd {
         time_tag_interval has passed, stamped with the time the device stamped its first sample. The first block after a gap carries gr:rx_overflow with the
         cause in rx_overflow_cause, and gr:n_dropped_samples where the stamps measure the
         shed. The first sample a retune reaches carries the new gr:frequency.
+    contract: T is the sample type of both ports. In the float form full scale is 1.0, and
+        libuhd divides each code by 32767. In the 16-bit form full scale is 32768: an sc16 wire
+        gives the code the radio sent, and an sc8 wire the code times 256, corrected by libuhd for
+        the gain of the DSP on an N200, N210, USRP2 or B100. The settings, the readings, the
+        controls, the tags and the gap markers are the same in both.
+    trap: the DSP core of an N200, N210, USRP2 or B100 halves its samples at some decimations.
+        libuhd doubles them in every converter but the one from sc16 to sc16, so the 16-bit form
+        of an sc16 stream is 6 dB low there. libuhd offers no read of the factor.
+    trap: over an sc8 wire on those four radios the correction is about 1.001, and twice that where
+        the core halves. libuhd's table casts the product to 16 bits with no limit, and a part at
+        full scale can wrap in the 16-bit form: code -128 can read as a large positive part. Such a
+        stream runs on the sc16 wire or in the float form.
     contract: everything a host sets is a member of Settings, written through set() or a
         settings message. frequency, frequency_correction and lo_offset reach a streaming device
         on the block's control thread, one tune at a time in the order given; the gains, the
@@ -121,14 +133,15 @@ namespace capture::uhd {
         runs fast.
     verified-by: controls.uhd-a-settings-pass-never-waits-on-a-tune
 */
-struct Source : gr::Block<Source> {
+template <capture::SourceSample T>
+struct Source : gr::Block<Source<T>> {
     using Description = gr::Doc<R"(USRP source via libuhd.
-fc32 host samples over the sc16 or sc8 wire format. out carries the first device channel the
+Complex float or complex 16-bit samples over the sc16 or sc8 wire format. out carries the first device channel the
 channels setting lists, and out2 the second where it lists two; out2 may stay unconnected.
 The device list asks libuhd with the empty hint; a radio reached only through DPDK is not listed.)">;
 
-    gr::PortOut<std::complex<float>>               out;
-    gr::PortOut<std::complex<float>, gr::Optional> out2;
+    gr::PortOut<T>               out;
+    gr::PortOut<T, gr::Optional> out2;
 
     static constexpr const char* kDevice = "uhd"; // the family name a device listing and a probe carry
     static constexpr bool        kListingOpens = false; // the listing asks libuhd, which opens no unit
@@ -513,13 +526,14 @@ The device list asks libuhd with the empty hint; a radio reached only through DP
     std::optional<std::vector<std::string>> _antennaWritten; // per streaming channel
     // The wire format the streamer in force was built with. Guarded by _ctrlMutex.
     std::string                 _wireFormat = "sc16";
+    int                         _hostShift  = 0; // hostShiftFor the streamer in force, written by start() before any thread runs
     /*| frame: the converter clock the open address fixed, empty where the open left the
             choice to UHD. Guarded by _ctrlMutex.
     */
     std::optional<double>       _clockInForceHz;
     std::uint64_t               _lastTagTimeNs = 0;
-    std::vector<std::complex<float>> _recvBuf; // the drain's buffer, on the consumer thread
-    std::vector<std::complex<float>> _recvBuf2; // the second channel's, where out2 takes nothing
+    std::vector<T>              _recvBuf;  // the drain's buffer, on the consumer thread
+    std::vector<T>              _recvBuf2; // the second channel's, where out2 takes nothing
     std::vector<std::size_t>         _channels{0UZ}; // the device channels streaming, written by start() before any thread runs
     bool                             _secondPublished = false; // out2 has a reader and a channel, on the consumer thread
     // Whether another handle in this process held the device at the open. Written by start()
@@ -1136,7 +1150,9 @@ The device list asks libuhd with the empty hint; a radio reached only through DP
             one frame or the frame is zero. The consumer loop then waits for the graph to move
             and asks again.
         frame: whole frames end every receive on a frame boundary. Each receive therefore
-            starts at a frame's first sample and carries that frame's stamp.
+            starts at a frame's first sample and carries that frame's stamp. The consumer loop
+            asks for less where the reader takes nothing until it has more than whole frames
+            leave it.
         why: a receive lands in a reservation on the output edge and holds it until it returns.
             A receive that fills the edge leaves no room for the next until the reader has
             taken everything, and the transport overflows meanwhile. A receive of a quarter of
@@ -1833,8 +1849,8 @@ The device list asks libuhd with the empty hint; a radio reached only through DP
         }
         std::string conflict;
         try {
-            ::uhd::stream_args_t streamArgs("fc32", _wireFormat);
-            streamArgs.channels = _channels;
+            const ::uhd::stream_args_t streamArgs = streamArgsFor(_wireFormat, _channels);
+            _hostShift          = hostShiftFor(_openTruth.deviceKind, _wireFormat);
             const double clock  = masterClockOf(*_usrp);
             _stream             = _usrp->get_rx_stream(streamArgs);
             {
@@ -2969,9 +2985,31 @@ The device list asks libuhd with the empty hint; a radio reached only through DP
             first and the second's into second, and answer the samples each received. second
             is read only where two channels stream.
     */
-    std::size_t recvInto(std::complex<float>* first, std::complex<float>* second, std::size_t nSamples, ::uhd::rx_metadata_t& md, double timeoutS) {
+    std::size_t recvInto(T* first, T* second, std::size_t nSamples, ::uhd::rx_metadata_t& md, double timeoutS) {
         std::array<void*, kMaxChannels> buffs{first, second};
-        return _stream->recv(::uhd::rx_streamer::buffs_type(buffs.data(), std::min(_channels.size(), kMaxChannels)), nSamples, md, timeoutS);
+        const std::size_t               n = _stream->recv(::uhd::rx_streamer::buffs_type(buffs.data(), std::min(_channels.size(), kMaxChannels)), nSamples, md, timeoutS);
+        if constexpr (std::same_as<T, std::complex<std::int16_t>>) {
+            if (_hostShift != 0) {
+                shiftLeft({first, n}, _hostShift);
+                if (_channels.size() > 1UZ) {
+                    shiftLeft({second, n}, _hostShift);
+                }
+            }
+        }
+        return n;
+    }
+
+    /*| contract: what start() asks libuhd's receive streamer for: host samples of this block's
+            sample type, fc32 or sc16, over the wire format given, from the device channels
+            given.
+        verified-by: controls.uhd-the-streamer-hands-over-the-samples-of-the-form
+    */
+    static constexpr const char* kHostFormat = std::same_as<T, std::complex<float>> ? "fc32" : "sc16";
+
+    static ::uhd::stream_args_t streamArgsFor(const std::string& wireFormat, const std::vector<std::size_t>& channels) {
+        ::uhd::stream_args_t args(kHostFormat, wireFormat);
+        args.channels = channels;
+        return args;
     }
 
     /*| contract: the lead from the device time a two-channel start is asked at to the time
@@ -3622,6 +3660,8 @@ The device list asks libuhd with the empty hint; a radio reached only through DP
         auto&             writer2   = out2.streamWriter();
         // Both writers take every receive, so the room is the smaller of the two.
         const auto        roomNow   = [&] { return _secondPublished ? std::min(writer.available(), writer2.available()) : writer.available(); };
+        // And the shorter of the two edges bounds a receive.
+        const auto        edgeNow   = [&] { return _secondPublished ? std::min(writer.buffer().size(), writer2.buffer().size()) : writer.buffer().size(); };
         const auto        keepGoing = [this] { return gr::lifecycle::isActive(this->state()) && !_consumer.stopRequested(); };
         std::uint64_t    gapsSeen            = 0;
         int              consecutiveTimeouts = 0;
@@ -3666,7 +3706,24 @@ The device list asks libuhd with the empty hint; a radio reached only through DP
             }
             afterWait = true;
             sinceWait = 0;
+            return std::chrono::nanoseconds(ns);
         };
+
+        /*| contract: a receive asks for whole frames while the reader takes samples. Once the
+                room under one frame has stood unchanged for roomWaitBound, receives ask for the
+                room there is, up to the end of the frame, until a whole frame fits again.
+            why: a reader that waits for the whole edge gets nothing where whole frames leave the
+                last part of it empty, and an edge shorter than a frame holds none. Either way
+                the stream would stand still with no message.
+            frame: libuhd hands the rest of a frame to the next receive, stamped at that
+                receive's first sample. intoFrame counts the samples of the frame already taken,
+                and the next receive of whole frames asks for that many less, which ends it on a
+                frame boundary. A receive that falls short of its request ended with its packet.
+            verified-by: controls.uhd-a-reader-of-the-whole-edge-gets-it
+        */
+        bool                     fillRoom  = false;
+        std::size_t              intoFrame = 0UZ;
+        std::chrono::nanoseconds stoodFor{0};
 
         while (!_consumer.stopFlag.load(std::memory_order_acquire)) {
             /*| invariant: a writer span hands its samples to the edge when it is released at
@@ -3690,15 +3747,22 @@ The device list asks libuhd with the empty hint; a radio reached only through DP
             */
             const bool        publishing = keepGoing();
             const std::size_t room       = publishing ? roomNow() : _recvBuf.size();
-            const std::size_t edge       = publishing ? writer.buffer().size() : 2UZ * room;
-            const std::size_t request    = recvRequest(room, edge, frame, rateInForce());
+            const std::size_t edge       = publishing ? edgeNow() : 2UZ * room;
+            const std::size_t whole      = recvRequest(room, edge, frame, rateInForce());
+            fillRoom                     = fillRoom && whole == 0UZ;
+            const std::size_t request    = fillRoom ? std::min(room, frame - intoFrame) : whole > 0UZ ? whole - intoFrame : 0UZ;
             if (request == 0UZ) {
-                const std::size_t seen = this->progress->value();
-                if (!publishing || roomNow() < frame) {
-                    waitForRoom(seen, edge);
+                const std::size_t seen   = this->progress->value();
+                const std::size_t before = publishing ? roomNow() : 0UZ;
+                if (!publishing || before < frame) {
+                    const std::chrono::nanoseconds waited = waitForRoom(seen, edge);
+                    const bool                     stood  = publishing && before > 0UZ && roomNow() == before;
+                    stoodFor                              = stood ? stoodFor + waited : std::chrono::nanoseconds{0};
+                    fillRoom                              = fillRoom || (stood && stoodFor >= roomWaitBound(edge, streamRateHz(*this)));
                 }
                 continue;
             }
+            stoodFor = std::chrono::nanoseconds{0};
             auto span  = writer.template tryReserve<gr::SpanReleasePolicy::ProcessNone>(publishing ? request : 0UZ);
             auto span2 = writer2.template tryReserve<gr::SpanReleasePolicy::ProcessNone>(publishing && _secondPublished ? request : 0UZ);
             if (publishing && (span.empty() || (_secondPublished && span2.empty()))) {
@@ -3718,6 +3782,8 @@ The device list asks libuhd with the empty hint; a radio reached only through DP
                 _streamDead.store(true, std::memory_order_release);
                 return;
             }
+
+            intoFrame = nSamples == request ? (intoFrame + nSamples) % frame : 0UZ;
 
             const bool overflowAfterWait = afterWait;
             if (afterWait) {
@@ -3866,7 +3932,10 @@ The device list asks libuhd with the empty hint; a radio reached only through DP
     }
 };
 
-inline std::string Source::closedRadio() { return description::render(Source::descriptionFor(ProbedDomain{})); }
+template <capture::SourceSample T>
+std::string Source<T>::closedRadio() {
+    return description::render(descriptionFor(ProbedDomain{}));
+}
 
 } // namespace capture::uhd
 

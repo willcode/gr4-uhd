@@ -4,7 +4,7 @@
 The family contracts are in `knowledge/common.md`. This file holds the USRP's own facts.
 
 **purpose**
-`capture::uhd::Source` and `capture::uhd::Sink` drive a USRP through UHD 4's `multi_usrp`
+`capture::uhd::Source<T>` and `capture::uhd::Sink` drive a USRP through UHD 4's `multi_usrp`
 interface, its property tree and its metadata error codes. The two are peers.
 `capture::uhd::Device.hpp` holds, once, every body the two share and every body that
 describes the device rather than one direction, each taking a `Direction` where the two
@@ -20,6 +20,37 @@ wait with the live predicate the waits default to, and the sensor sweep. A name 
 calls on a block — `sampleRates`, `sampleRatesFor`, `optionIndexFor`, `probeTruth`,
 `enumerateDevices`, `describeControls`, `SensorSweep` — stays on it and forwards to the
 shared body.
+
+**sample type**
+T, the sample of `out` and `out2`, is `std::complex<float>` or `std::complex<std::int16_t>`, and
+it chooses the host format of the streamer: `fc32` or `sc16`. libuhd writes either into the output
+edge in place. Its converters set the scale, read in libuhd 4.9.0.1:
+
+| wire → host | what the converter does |
+|---|---|
+| `sc16` → `fc32` | the code times the streamer's scalar, 1/32767 |
+| `sc16` → `sc16` | the code, copied; the scalar is not applied |
+| `sc8` → `fc32` | the code times 256/32767 and the DSP correction below; on a USRP1 1/127 |
+| `sc8` → `sc16` | the code times 256 and the DSP correction below, from a table, cast with no limit |
+| `sc8` → `sc16`, USRP1 | the code, copied; `hostShiftFor` gives the 8 bits the source shifts it by |
+
+The RFNoC radios (X3xx, N3xx, E3xx, X4xx) have no converter from `sc8` to either host format, so
+an `sc8` stream of theirs fails in both forms.
+
+The DSP core of the N200, N210, USRP2 and B100 (`rx_dsp_core_200`) halves its output where the
+CORDIC and CIC gain leaves no headroom, and libuhd doubles the samples back through the
+streamer's scalar. The `sc16` to `sc16` converter applies no scalar, so the 16-bit form of an
+`sc16` stream is 6.02 dB low at those decimations: 7, 14, 23, 27, 28, 33, 39, 46, 47, 54, 55, 56, 65
+to 67, 77 to 79, 91 to 94, 108 to 112 and more up to 512, worked out from the core's formula and
+not measured on a radio. libuhd offers no read of the factor. The core of a B2xx
+(`rx_dsp_core_3000`) has no such step.
+
+Over `sc8` those four radios wrap in the 16-bit form. Their streamer's scalar holds the DSP
+correction, about 1.001, and twice that at the decimations above; the table of `sc8` to `sc16` casts
+the product to 16 bits with no limit. Through libuhd 4.9.0.1's own converter code -128 reads +32736
+at decimation 4 and +32730 at 100, and code 70 reads -29739 at 28. The float form reads -1.001
+at the first. An `sc8` stream that may reach full scale takes the float form on these radios, or
+the `sc16` wire.
 
 **algorithm**
 The sink's drain is the block's own thread, blocking in `send()` at the sample rate, and what
@@ -197,7 +228,10 @@ under UHD's own frame, and 363 on an N210: the room the edge has, capped at a qu
 edge and at 20 ms of the rate in force, and never below one frame. Below one frame of room the
 thread waits on the graph's progress counter, which the reader moves when it takes samples, for
 at most the time the stream takes to fill half the edge and at most 0.1 s; it then applies
-pending settings and asks again. A receive of whole frames ends on a frame boundary, so each
+pending settings and asks again. Once the room under one frame has stood unchanged for that long,
+the thread asks for the room the edge has, up to the end of the frame, until a whole frame fits
+again. A reader that waits for the whole edge would otherwise get nothing, with no message, and so
+would any reader of an edge shorter than a frame. A receive of whole frames ends on a frame boundary, so each
 receive carries the stamp of its own first sample. The cap at a quarter of the edge lets receives
 land while the reader takes the rest, and the thread then seldom waits for room. A receive of the
 whole edge leaves no room for the next until the reader has taken everything, and on a B205mini

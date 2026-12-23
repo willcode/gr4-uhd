@@ -1,9 +1,33 @@
 <!-- Copyright 2026 Jeff Long; SPDX-License-Identifier: MIT -->
 # uhd: the USRP source and sink
 
-`capture::uhd::Source` receives from a USRP and `capture::uhd::Sink`
+`capture::uhd::Source<T>` receives from a USRP and `capture::uhd::Sink`
 transmits to one, through libuhd's `multi_usrp` interface. Both are GNU Radio
-4 blocks of complex float samples. The family word is `uhd`.
+4 blocks. The sink takes complex float samples. The family word is `uhd`.
+
+## Sample type
+
+The source's `T` is the sample type of `out` and `out2`:
+
+| `T` | Registry name | Full scale |
+|---|---|---|
+| `std::complex<float>` | `capture::uhd::Source<complex<float32>>` | 1.0 |
+| `std::complex<std::int16_t>` | `capture::uhd::Source<complex<int16>>` | 32768 |
+
+The 16-bit form holds the codes the radio sent over an `sc16` wire, unchanged.
+Over an `sc8` wire each code is times 256, the level of `sc16`. libuhd forms
+the float samples as the code over 32767, so a 16-bit part over 32768 reads
+0.0003 dB below the float part. On a USRP1 over `sc8` it is 0.07 dB. Settings,
+readings, controls and tags are the same in both forms.
+
+Two limits hold for the 16-bit form on an N200, N210, USRP2 or B100:
+
+- Over `sc16` it is 6 dB low at some decimations, among them 7, 14, 23, 28, 56
+  and 112. The radio halves its samples there, and libuhd doubles them again
+  in the float form.
+- Over `sc8` a part at full scale can wrap to the other sign: libuhd
+  multiplies by slightly more than 256, and by twice that at those decimations.
+  Use the `sc16` wire or the float form.
 
 ## Selecting a unit
 

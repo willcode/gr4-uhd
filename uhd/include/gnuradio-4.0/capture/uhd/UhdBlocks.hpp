@@ -18,7 +18,7 @@
 #include <capture/uhd/Source.hpp>
 
 GR_REGISTER_BLOCK(capture::uhd::Sink)
-GR_REGISTER_BLOCK(capture::uhd::Source)
+GR_REGISTER_BLOCK(capture::uhd::Source, [T], [ std::complex<float>, std::complex<std::int16_t> ])
 
 #ifdef CAPTURE_DEVICE_LISTINGS
 namespace capture::uhd {

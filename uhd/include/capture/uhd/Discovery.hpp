@@ -14,6 +14,6 @@ namespace capture::uhd {
 /*| role: the blocks the discovery library lists and probes for the USRP family: its source and
         its sink.
 */
-using DiscoveryBlocks = capture::BlockList<Source, Sink>;
+using DiscoveryBlocks = capture::BlockList<Source<std::complex<float>>, Sink>;
 
 } // namespace capture::uhd

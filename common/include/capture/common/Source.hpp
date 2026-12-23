@@ -7,6 +7,7 @@
 
 #include <gnuradio-4.0/Block.hpp>
 #include <gnuradio-4.0/Tag.hpp>
+#include <gnuradio-4.0/meta/utils.hpp>
 
 #include <capture/common/Device.hpp>
 
@@ -24,11 +25,36 @@
 #include <thread>
 #include <utility>
 
+/*| role: complex 16-bit counts as an arithmetic sample to GNU Radio 4, as complex float does.
+    why: an edge whose size nobody sets holds 65536 samples of an arithmetic sample type and 64 of
+        any other, rounded up to a page: 1024 of complex 16-bit, less than one receive of a radio.
+    frame: gr::is_arithmetic_sample is the core's extension point. The constraint retires this
+        specialization where gr::arithmetic_or_complex_like covers the type.
+    trap: a program holds one such specialization for complex 16-bit. A second library that
+        writes its own fails to compile beside this one where a file includes both, and where
+        separate files do, the program breaks the one-definition rule with no message. Every file
+        of a program that wires a port of complex 16-bit samples includes this header; where one
+        does not, the edge can hold 1024 samples, with no message.
+*/
+template <typename T>
+    requires(std::same_as<T, std::complex<std::int16_t>> && !gr::arithmetic_or_complex_like<T>)
+struct gr::is_arithmetic_sample<T> : std::true_type {};
+
+static_assert(gr::arithmetic_sample_like<std::complex<std::int16_t>>);
+
 /*| role: the publish side every device source block shares: the hold-and-retry publish, the
         rate and frequency tags on a stream's first block, the periodic timing tag and the gap
         marker.
 */
 namespace capture {
+
+/*| role: the sample types of a source that offers its samples in two forms: complex float, and
+        complex 16-bit for a radio whose link carries 16-bit samples.
+    contract: full scale is 1.0 in the float form and 32768 in the 16-bit form. A source states
+        the scale its float form divides by where that is another figure.
+*/
+template <typename T>
+concept SourceSample = std::same_as<T, std::complex<float>> || std::same_as<T, std::complex<std::int16_t>>;
 
 // Wall-clock nanoseconds for the SDR_WALLCLOCK timing tags.
 inline std::uint64_t wallClockNs() {

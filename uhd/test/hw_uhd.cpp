@@ -52,7 +52,12 @@
 namespace {
 
 using CF32      = std::complex<float>;
+using CI16      = std::complex<std::int16_t>;
 using Clock     = std::chrono::steady_clock;
+
+// The float form, which every case but the one of the 16-bit form streams.
+using FloatSource = capture::uhd::Source<CF32>;
+
 using Scheduled = capture::test::ScheduledGraph<gr::scheduler::ExecutionPolicy::single_threaded_blocking>;
 
 // ---- what the sink reports -----------------------------------------------------------
@@ -238,16 +243,20 @@ void countTag(const gr::property_map& map, std::size_t index) {
     }
 }
 
-/*| role: the host, as a block: it takes everything and counts what it took.
+/*| role: the counting sink of these cases, over either sample type T of the source. Its counts
+        are of samples over full scale.
     frame: the power accumulator runs per span rather than per sample, so a case that asks
         for a mean level pays one atomic add per block.
     trap: the one-shot stall sleeps on the scheduler thread, which is the thread the source's
         work() runs on, so the source's publish blocks for exactly as long as a host that has
         stopped draining would block it.
 */
-struct [[maybe_unused]] hw_sink : gr::Block<hw_sink> {
-    gr::PortIn<CF32> in;
-    GR_MAKE_REFLECTABLE(hw_sink, in);
+template <typename T>
+struct [[maybe_unused]] hw_sink_of : gr::Block<hw_sink_of<T>> {
+    gr::PortIn<T> in;
+    GR_MAKE_REFLECTABLE(hw_sink_of, in);
+
+    std::vector<CF32> _scaled; // the 16-bit samples over full scale, 32768
 
     gr::work::Status processBulk(gr::InputSpanLike auto& inSpan) {
         for (const gr::Tag& tag : inSpan.rawTags) {
@@ -260,7 +269,13 @@ struct [[maybe_unused]] hw_sink : gr::Block<hw_sink> {
         if (g_samples.load(std::memory_order_relaxed) == 0UL) {
             g_firstSampleWallNs.store(capture::wallClockNs(), std::memory_order_relaxed);
         }
-        g_accum.add(std::span<const CF32>(inSpan.data(), n));
+        if constexpr (std::same_as<T, CF32>) {
+            g_accum.add(std::span<const CF32>(inSpan.data(), n));
+        } else {
+            _scaled.resize(n);
+            std::ranges::transform(std::span<const T>(inSpan.data(), n), _scaled.begin(), [](T s) { return CF32{static_cast<float>(s.real()) / 32768.0f, static_cast<float>(s.imag()) / 32768.0f}; });
+            g_accum.add(_scaled);
+        }
         g_samples.fetch_add(n, std::memory_order_relaxed);
         if (g_gapWatch.load(std::memory_order_relaxed)) {
             const std::uint64_t now  = steadyNs();
@@ -283,6 +298,8 @@ struct [[maybe_unused]] hw_sink : gr::Block<hw_sink> {
         return gr::work::Status::OK;
     }
 };
+
+using hw_sink = hw_sink_of<CF32>;
 
 // ---- the rig -------------------------------------------------------------------------
 
@@ -377,7 +394,7 @@ std::string receivePort(const capture::uhd::DeviceTruth& truth) {
 // The device's own answers, read once per case while nothing holds the radio.
 capture::uhd::DeviceTruth probeAt(double rateHz) {
     capture::uhd::DeviceTruth truth;
-    if (!capture::uhd::Source::probeTruth(deviceArgs(), rateHz, truth)) {
+    if (!FloatSource::probeTruth(deviceArgs(), rateHz, truth)) {
         std::fprintf(stderr, "the device did not probe\n");
     }
     return truth;
@@ -490,7 +507,7 @@ gr::property_map sourceSettings(double rateHz, double freqHz, double gainDb, con
         guarantee about the first is only testable against the first.
 */
 template <typename R, typename Fn>
-R deviceRead(capture::uhd::Source& src, R fallback, Fn&& fn) {
+R deviceRead(FloatSource& src, R fallback, Fn&& fn) {
     std::lock_guard lock(src._ctrlMutex);
     if (src._usrp == nullptr) {
         return fallback;
@@ -531,12 +548,12 @@ bool waitForDeviceUp(const capture::uhd::Sink& sink, std::chrono::milliseconds l
 void settle(int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); }
 
 // Run body(source) against a started graph, then stop it and release the device.
-template <typename Body>
+template <typename T = CF32, typename Body>
 bool withGraph(gr::property_map settings, Body&& body) {
     resetCounters();
     gr::Graph flow;
-    auto&     src  = flow.emplaceBlock<capture::uhd::Source>(std::move(settings));
-    auto&     sink = flow.emplaceBlock<hw_sink>({{"name", std::string("host")}});
+    auto&     src  = flow.emplaceBlock<capture::uhd::Source<T>>(std::move(settings));
+    auto&     sink = flow.emplaceBlock<hw_sink_of<T>>({{"name", std::string("host")}});
     if (!flow.connect<"out", "in">(src, sink).has_value()) {
         std::fprintf(stderr, "the source does not wire to the sink\n");
         return false;
@@ -665,7 +682,7 @@ bool withPorts(gr::property_map settings, bool second, Body&& body) {
         r.reset();
     }
     gr::Graph flow;
-    auto&     src   = flow.emplaceBlock<capture::uhd::Source>(std::move(settings));
+    auto&     src   = flow.emplaceBlock<FloatSource>(std::move(settings));
     auto&     first = flow.emplaceBlock<hw_port_sink>({{"name", std::string("host0")}, {"port", gr::Size_t{0U}}});
     if (!flow.connect<"out", "in">(src, first).has_value()) {
         std::fprintf(stderr, "out does not wire to the first host\n");
@@ -1008,7 +1025,7 @@ SideBHearing hearOnSideB(double rateHz, double freqHz, std::vector<gr::Size_t> r
     rx.insert_or_assign("dc_offset_correction", std::vector<bool>(n, true));
     rx.insert_or_assign("iq_balance_correction", std::vector<bool>(n, true));
     rx.insert_or_assign("channels", std::move(rxChannels));
-    const bool ran = withGraph(std::move(rx), [&](capture::uhd::Source&, auto&) {
+    const bool ran = withGraph(std::move(rx), [&](FloatSource&, auto&) {
         h.received = waitForSamples(std::chrono::milliseconds(6000));
         g_accum.setBinFreq(binCycles);
         resetPower();
@@ -1137,7 +1154,7 @@ std::optional<double> frontendTopHz() {
 /*| contract: the gain one element holds on the source's open device, or the overall gain for
         an empty name, read from the device; zero where the read fails.
 */
-double elementGainOf(capture::uhd::Source& src, const std::string& element) {
+double elementGainOf(FloatSource& src, const std::string& element) {
     return deviceRead(src, 0.0, [&element](uhd::usrp::multi_usrp& u) { return element.empty() ? u.get_rx_gain(0) : u.get_rx_gain(element, 0); });
 }
 
@@ -1151,7 +1168,7 @@ double elementGainOf(capture::uhd::Source& src, const std::string& element) {
         lo_offset, bandwidth and the two corrections do on a read B200-series unit, and one
         entry per running channel otherwise. A setting that holds one value takes it alone.
 */
-bool setControlOf(capture::uhd::Source& src, std::string_view id, double value) {
+bool setControlOf(FloatSource& src, std::string_view id, double value) {
     const auto surface = src.controlSurface();
     const auto desc    = std::ranges::find_if(surface, [id](const capture::ControlDesc& c) { return c.id == id; });
     if (desc == surface.end() || desc->setting.empty()) {
@@ -1199,7 +1216,7 @@ bool setControlOf(capture::uhd::Source& src, std::string_view id, double value) 
 /*| contract: write one gain element of a running source through gain_elements, and the
         overall gain through gains for the empty name. True where the set() took the key.
 */
-bool setElementGainOf(capture::uhd::Source& src, const std::string& element, double dB) {
+bool setElementGainOf(FloatSource& src, const std::string& element, double dB) {
     const auto took = element.empty() ? src.set(gr::property_map{{"gains", std::vector<double>{dB}}}) : src.set(gr::property_map{{"gain_elements", gr::property_map{{std::pmr::string(element), gr::pmt::Value(dB)}}}});
     if (!took.has_value()) {
         return false;
@@ -1217,7 +1234,7 @@ bool setElementGainOf(capture::uhd::Source& src, const std::string& element, dou
         one each readings period and a whole one every kWholeSweepEvery of them, so a reading
         outside the brief set is held only once the first whole sweep has landed.
 */
-bool readSensorsOf(capture::uhd::Source& src, std::vector<capture::SensorReading>& out, capture::uhd::SensorSweep = capture::uhd::SensorSweep::Full) {
+bool readSensorsOf(FloatSource& src, std::vector<capture::SensorReading>& out, capture::uhd::SensorSweep = capture::uhd::SensorSweep::Full) {
     out.clear();
     if (!src.deviceUp()) {
         return false;
@@ -1303,7 +1320,7 @@ int main(int argc, char** argv) {
         std::uint64_t    firstTrigger = 0;
         std::uint64_t    firstSample  = 0;
 
-        const bool ran = withGraph(sourceSettings(kRate, defaultFreq(), 38.0, sourcePort()), [&](capture::uhd::Source&, auto&) {
+        const bool ran = withGraph(sourceSettings(kRate, defaultFreq(), 38.0, sourcePort()), [&](FloatSource&, auto&) {
             expect(waitForSamples(std::chrono::milliseconds(6000))) << "the stream starts";
             const std::uint64_t at0 = g_samples.load();
             const auto          t0  = Clock::now();
@@ -1330,13 +1347,80 @@ int main(int argc, char** argv) {
         expect(deviceOpens()) << "the device was released";
     });
 
+    cases("uhd.the-16-bit-form-streams-at-the-level-of-the-float-form", [] {
+        /*| frame: one rate, one tune and one gain, streamed by each form in turn over each wire
+                format. The levels are of the same input seconds apart, so they agree as closely as
+                the band holds still.
+            frame: the gain is the first of a climb in 6 dB steps that puts the float level over
+                sc16 above -28 dBFS. The rms of a part is then about four steps of the 8-bit wire.
+                A level above -12 dBFS leaves too little room before clipping, and a bench that
+                gives no level between the two skips the case.
+            trap: an N200, N210, USRP2 or B100 halves the sc16 samples of the 16-bit form at some
+                decimations. The decimation here, 50 at a 100 MHz clock, is not one of them.
+        */
+        constexpr double  kRate   = 2.0e6;
+        const std::string antenna = benchAntenna().empty() ? std::string("RX2") : benchAntenna();
+        double            gainDb  = 0.0;
+        double            found   = -300.0;
+        const bool        climbed = withGraph(sourceSettings(kRate, defaultFreq(), 38.0, antenna), [&](FloatSource& src, auto&) {
+            if (!waitForSamples(std::chrono::milliseconds(6000))) {
+                return;
+            }
+            for (gainDb = 38.0; gainDb <= benchTruth().gainMaxDb; gainDb += 6.0) {
+                std::ignore = src.set(gr::property_map{{"gains", std::vector<double>{gainDb}}});
+                settle(300);
+                found = dbfsOver(0.5);
+                std::printf("gain %.0f dB: %.2f dBFS\n", gainDb, found);
+                if (found > -28.0) {
+                    return;
+                }
+            }
+        });
+        expect(climbed) << "the graph of the gain climb ran";
+        expect(found > -299.0) << "and delivered samples";
+        if (!(found > -28.0 && found < -12.0)) {
+            skipCase(std::format("no gain put the level between -28 and -12 dBFS; the last read {:.2f}", found));
+            return;
+        }
+        const auto measure = [&]<typename T>(const std::string& wire, double& rate) {
+            gr::property_map settings = sourceSettings(kRate, defaultFreq(), gainDb, antenna);
+            settings["wire_format"]   = wire;
+            double     level          = -300.0;
+            const bool ran            = withGraph<T>(std::move(settings), [&](auto&, auto&) {
+                expect(waitForSamples(std::chrono::milliseconds(6000))) << "the stream starts";
+                settle(500);
+                resetPower();
+                const std::uint64_t at0 = g_samples.load();
+                const auto          t0  = Clock::now();
+                settle(2000);
+                rate  = static_cast<double>(g_samples.load() - at0) / std::chrono::duration<double>(Clock::now() - t0).count();
+                level = meanDbfs();
+            });
+            expect(ran) << "the graph ran over " << wire;
+            return level;
+        };
+        for (const std::string wire : {"sc16", "sc8"}) {
+            double       floatRate = 0.0;
+            double       codesRate = 0.0;
+            const double floatDbfs = measure.template operator()<CF32>(wire, floatRate);
+            const double codesDbfs = measure.template operator()<CI16>(wire, codesRate);
+            std::printf("%s: 16-bit form %.2f dBFS at %.1f S/s; float form %.2f dBFS at %.1f S/s\n", wire.c_str(), codesDbfs, codesRate, floatDbfs, floatRate);
+            expect(std::abs(codesRate - kRate) <= 0.02 * kRate) << wire << ": the delivered rate is within 2 percent of the requested one";
+            expect(std::isfinite(floatDbfs) && floatDbfs > -40.0 && std::isfinite(codesDbfs) && codesDbfs > -40.0) << wire << ": each form carries a signal";
+            expect(std::abs(codesDbfs - floatDbfs) < 3.0) << wire << ": both forms state one level";
+            expect(g_timingTags.load() >= 1UL && g_rateTags.load() >= 1UL) << wire << ": the rate tag and a timing tag";
+            expect(g_eosTags.load() == 1UL) << wire << ": exactly one end-of-stream tag after stop";
+        }
+        expect(deviceOpens()) << "the device was released";
+    });
+
     cases("uhd.rate-ladder", [] {
         /*| frame: the ladder the device itself states, not a list written for one model. A
                 fixed-clock radio states hundreds of entries, so the ones opened are spread
                 across it with both ends among them.
         */
         const auto& truth = benchTruth();
-        const auto  ladder = capture::uhd::Source::sampleRatesFor(truth);
+        const auto  ladder = FloatSource::sampleRatesFor(truth);
         const auto  rates  = spreadOver(ladder, 10UZ);
         bool        everyRateStreamed = true;
         bool        everyRateLanded   = true;
@@ -1347,7 +1431,7 @@ int main(int argc, char** argv) {
             std::uint64_t overflow = 0;
             double        seconds  = 0.0;
 
-            const bool ran = withGraph(sourceSettings(want, defaultFreq(), 38.0, sourcePort()), [&](capture::uhd::Source& src, auto&) {
+            const bool ran = withGraph(sourceSettings(want, defaultFreq(), 38.0, sourcePort()), [&](FloatSource& src, auto&) {
                 if (!waitForSamples(std::chrono::milliseconds(6000))) {
                     return;
                 }
@@ -1393,7 +1477,7 @@ int main(int argc, char** argv) {
                     stand and the clock range bounds them.
             */
             std::printf("rate-ladder: this radio's clock is programmable, so the ladder is the picks\n");
-            expect(ladder == capture::uhd::Source::sampleRates("type=b200")) << "the ladder is the picks and not the stated set";
+            expect(ladder == FloatSource::sampleRates("type=b200")) << "the ladder is the picks and not the stated set";
             for (const double r : ladder) {
                 expect(r >= truth.mclkMinHz / capture::uhd::kMaxDecimation && r <= truth.mclkMaxHz) << "every entry is inside what the master clock reaches";
             }
@@ -1446,7 +1530,7 @@ int main(int argc, char** argv) {
         double                    afterHigh          = 0.0;
         double                    forwardedLow       = 0.0;
 
-        const bool ran = withGraph(sourceSettings(2.0e6, defaultFreq(), 38.0, sourcePort()), [&](capture::uhd::Source& src, auto&) {
+        const bool ran = withGraph(sourceSettings(2.0e6, defaultFreq(), 38.0, sourcePort()), [&](FloatSource& src, auto&) {
             expect(waitForSamples(std::chrono::milliseconds(6000))) << "the stream starts";
             for (const double f : wanted) {
                 std::ignore = src.set(gr::property_map{{"frequency", std::vector<double>{f}}});
@@ -1494,7 +1578,7 @@ int main(int argc, char** argv) {
         double           plain = 0.0;
         double           bent  = 0.0;
 
-        const bool ran = withGraph(sourceSettings(2.0e6, kFreq, 38.0, sourcePort()), [&](capture::uhd::Source& src, auto&) {
+        const bool ran = withGraph(sourceSettings(2.0e6, kFreq, 38.0, sourcePort()), [&](FloatSource& src, auto&) {
             expect(waitForSamples(std::chrono::milliseconds(6000))) << "the stream starts";
             plain       = deviceRead(src, 0.0, [](uhd::usrp::multi_usrp& u) { return u.get_rx_freq(0); });
             std::ignore = src.set(gr::property_map{{"frequency_correction", kPpm}});
@@ -1542,7 +1626,7 @@ int main(int argc, char** argv) {
         bool                      unknownRefused      = true;
         double                    readBackUs          = 0.0;
 
-        const bool ran = withGraph(sourceSettings(2.0e6, defaultFreq(), truth.gainMinDb, sourcePort()), [&](capture::uhd::Source& src, auto&) {
+        const bool ran = withGraph(sourceSettings(2.0e6, defaultFreq(), truth.gainMinDb, sourcePort()), [&](FloatSource& src, auto&) {
             expect(waitForSamples(std::chrono::milliseconds(6000))) << "the stream starts";
             for (const double g : steps) {
                 std::ignore = src.set(gr::property_map{{"gains", std::vector<double>{g}}});
@@ -1598,11 +1682,11 @@ int main(int argc, char** argv) {
         for (const auto& a : truth.antennas) {
             std::printf("probe: antenna \"%s\"\n", a.c_str());
         }
-        for (const auto& [label, devstr] : capture::uhd::Source::enumerateDevices()) {
+        for (const auto& [label, devstr] : FloatSource::enumerateDevices()) {
             std::printf("probe: enumerated \"%s\" as \"%s\"\n", label.c_str(), devstr.c_str());
         }
         const capture::TruthContext ctx{.deviceParams = deviceArgs(), .sampleRate = 2.0e6, .centerFreq = defaultFreq()};
-        const auto                  controls = capture::uhd::Source::describeControls(truth, ctx);
+        const auto                  controls = FloatSource::describeControls(truth, ctx);
 
         std::size_t gainElements = 0;
         for (const auto& c : controls) {
@@ -1678,7 +1762,7 @@ int main(int argc, char** argv) {
         /*| frame: the same strings reach a caller through the sensor sweep, which is where a
                 receiver shows what device it is talking to. */
         std::string reading;
-        const bool  ran = withGraph(sourceSettings(2.0e6, defaultFreq(), truth.gainMinDb, sourcePort()), [&](capture::uhd::Source& src, auto&) {
+        const bool  ran = withGraph(sourceSettings(2.0e6, defaultFreq(), truth.gainMinDb, sourcePort()), [&](FloatSource& src, auto&) {
             expect(waitForSamples(std::chrono::milliseconds(6000))) << "the stream starts";
             std::vector<capture::SensorReading> readings;
             if (readSensorsOf(src, readings)) {
@@ -1718,7 +1802,7 @@ int main(int argc, char** argv) {
         double manualDbfs  = 0.0;
         double agcDbfs     = 0.0;
 
-        const bool ran = withGraph(sourceSettings(2.0e6, defaultFreq(), truth.gainMinDb, sourcePort()), [&](capture::uhd::Source& src, auto&) {
+        const bool ran = withGraph(sourceSettings(2.0e6, defaultFreq(), truth.gainMinDb, sourcePort()), [&](FloatSource& src, auto&) {
             expect(waitForSamples(std::chrono::milliseconds(6000))) << "the stream starts";
             /*| trap: the frontend's automatic DC offset correction is a loop that takes a
                     second or two to pull the offset down, and the offset is part of the mean
@@ -1753,7 +1837,7 @@ int main(int argc, char** argv) {
                     widest.name.c_str(), atStart, underAgc, afterFirst, high, afterSecond, low, afterAgcOff, manualDbfs, agcDbfs);
 
         const capture::TruthContext ctx{.deviceParams = deviceArgs(), .sampleRate = 2.0e6, .centerFreq = defaultFreq()};
-        const auto                  controls = capture::uhd::Source::describeControls(truth, ctx);
+        const auto                  controls = FloatSource::describeControls(truth, ctx);
         expect(std::ranges::find_if(controls, [](const auto& c) { return c.id == "AGC"; }) == controls.end()) << "the automatic mode is the gain_mode setting and never a descriptor";
 
         expect(std::abs(atStart - truth.gainMinDb) < widest.step + 0.01) << "the manual gain starts where the settings put it";
@@ -1791,7 +1875,7 @@ int main(int argc, char** argv) {
         std::vector<double>      powerDbfs;
         std::vector<double>      stated; // the ANTENNA default the surface states after each write, -1 where it states none
 
-        const bool ran = withGraph(sourceSettings(2.0e6, defaultFreq(), truth.gainMaxDb, sourcePort()), [&](capture::uhd::Source& src, auto&) {
+        const bool ran = withGraph(sourceSettings(2.0e6, defaultFreq(), truth.gainMaxDb, sourcePort()), [&](FloatSource& src, auto&) {
             expect(waitForSamples(std::chrono::milliseconds(6000))) << "the stream starts";
             for (const std::string& a : order) {
                 std::ignore = src.set(gr::property_map{{"input", std::vector<std::string>{a}}});
@@ -1869,7 +1953,7 @@ int main(int argc, char** argv) {
             gr::property_map settings = sourceSettings(kRate, freq, gain, sourcePort());
             settings.insert_or_assign("subdev", side.spec);
             Seen       s;
-            const bool ran = withGraph(std::move(settings), [&](capture::uhd::Source& src, auto&) {
+            const bool ran = withGraph(std::move(settings), [&](FloatSource& src, auto&) {
                 s.streamed = waitForSamples(std::chrono::milliseconds(6000));
                 settle(1500); // the DC offset loop settles, as in uhd.agc
                 s.name           = deviceRead(src, std::string{}, [](uhd::usrp::multi_usrp& u) { return u.get_rx_subdev_name(0); });
@@ -1943,7 +2027,7 @@ int main(int argc, char** argv) {
             }
             return 0.0;
         };
-        const bool ran = withPorts(std::move(settings), true, [&](capture::uhd::Source& src) {
+        const bool ran = withPorts(std::move(settings), true, [&](FloatSource& src) {
             streamed = waitForPortSamples(std::chrono::milliseconds(6000));
             settle(3000);
             spec0 = deviceRead(src, std::string{}, [](uhd::usrp::multi_usrp& u) { return u.get_rx_subdev_name(0); });
@@ -2009,7 +2093,7 @@ int main(int argc, char** argv) {
         runs[0].asked = {*other, wired};
         runs[1].asked = {wired, *other};
         for (Run& run : runs) {
-            const bool ran = withPorts(twoChannelSettings(4.0e6, freq, gain, run.asked), true, [&](capture::uhd::Source& src) {
+            const bool ran = withPorts(twoChannelSettings(4.0e6, freq, gain, run.asked), true, [&](FloatSource& src) {
                 expect(waitForPortSamples(std::chrono::milliseconds(6000))) << "the stream starts";
                 settle(1500); // the DC offset loop settles, as in uhd.agc
                 g_ports[0].resetPower();
@@ -2052,7 +2136,7 @@ int main(int argc, char** argv) {
         std::string held0;
         std::string held1;
         capture::uhd::DeviceTruth block;
-        const bool  ran = withPorts(std::move(settings), false, [&](capture::uhd::Source& src) {
+        const bool  ran = withPorts(std::move(settings), false, [&](FloatSource& src) {
             streamed = waitForPortSamples(std::chrono::milliseconds(6000));
             name1    = deviceRead(src, std::string{}, [](uhd::usrp::multi_usrp& u) { return u.get_rx_subdev_name(1); });
             held0    = deviceRead(src, std::string{}, [](uhd::usrp::multi_usrp& u) { return u.get_rx_antenna(0); });
@@ -2094,7 +2178,7 @@ int main(int argc, char** argv) {
         double                                 descriptorDefaultHz  = -1.0;
         bool                                   descriptorExists     = false;
 
-        const bool ran = withGraph(sourceSettings(firstRate, defaultFreq(), truth.gainMinDb, sourcePort()), [&](capture::uhd::Source& src, auto&) {
+        const bool ran = withGraph(sourceSettings(firstRate, defaultFreq(), truth.gainMinDb, sourcePort()), [&](FloatSource& src, auto&) {
             expect(waitForSamples(std::chrono::milliseconds(6000))) << "the stream starts";
             const auto readBw = [&src] { return deviceRead(src, 0.0, [](uhd::usrp::multi_usrp& u) { return u.get_rx_bandwidth(0); }); };
             const auto record = [&] { heldAgainstDevice.emplace_back(src.analogBandwidthHz(), readBw()); };
@@ -2116,7 +2200,7 @@ int main(int argc, char** argv) {
             record();
 
             const capture::TruthContext ctx{.deviceParams = deviceArgs(), .sampleRate = firstRate, .centerFreq = defaultFreq()};
-            for (const auto& c : capture::uhd::Source::describeControls(truth, ctx, src.analogBandwidthHz())) {
+            for (const auto& c : FloatSource::describeControls(truth, ctx, src.analogBandwidthHz())) {
                 if (c.id == "BANDWIDTH") {
                     descriptorExists     = true;
                     descriptorDefaultHz  = c.defValue;
@@ -2167,7 +2251,7 @@ int main(int argc, char** argv) {
         bool                                sweptTrue    = false;
         bool                                briefSwept   = false;
 
-        const bool ran = withGraph(sourceSettings(2.0e6, defaultFreq(), benchTruth().gainMinDb, sourcePort()), [&](capture::uhd::Source& src, auto& /*scheduled*/) {
+        const bool ran = withGraph(sourceSettings(2.0e6, defaultFreq(), benchTruth().gainMinDb, sourcePort()), [&](FloatSource& src, auto& /*scheduled*/) {
             expect(waitForSamples(std::chrono::milliseconds(6000))) << "the stream starts";
             /*| frame: the names the device itself lists, read through the block's own
                     handle so nothing else opens the radio. */
@@ -2178,7 +2262,7 @@ int main(int argc, char** argv) {
                     sweep below is read once every name listed is held or that time and three
                     periods more have passed. A B205mini's temp is outside the brief set.
             */
-            using capture::uhd::Source;
+            using Source = FloatSource;
             const auto wholeBy = Clock::now() + Source::kReadingsPeriod * static_cast<int>(Source::kWholeSweepEvery + 3U);
             const auto holdsEveryName = [&] {
                 std::vector<capture::SensorReading> held;
@@ -2205,7 +2289,7 @@ int main(int argc, char** argv) {
                 }
             }
             const auto t1 = Clock::now();
-            briefSwept    = readSensorsOf(src, brief, capture::uhd::Source::SensorSweep::Brief);
+            briefSwept    = readSensorsOf(src, brief, FloatSource::SensorSweep::Brief);
             briefMs       = std::chrono::duration<double, std::milli>(Clock::now() - t1).count();
 
         });
@@ -2297,7 +2381,7 @@ int main(int argc, char** argv) {
                 a tenth of a second or more, and a bound a few milliseconds wide fails on a busy
                 host.
         */
-        using Sweep = capture::uhd::Source::SensorSweep;
+        using Sweep = FloatSource::SensorSweep;
         struct Arm {
             const char*   name;
             bool          sweeps;
@@ -2330,7 +2414,7 @@ int main(int argc, char** argv) {
         Arm stall{.name = "consumer stalled 2 s", .sweeps = false, .asked = false, .kind = Sweep::Full, .periodMs = 0};
 
         const auto& truth  = benchTruth();
-        const auto  ladder = capture::uhd::Source::sampleRatesFor(truth);
+        const auto  ladder = FloatSource::sampleRatesFor(truth);
         double      kRate  = ladder.empty() ? 2.0e6 : ladder.front();
         for (const double r : ladder) {
             if (r <= 10.0e6) {
@@ -2341,7 +2425,7 @@ int main(int argc, char** argv) {
         bool                                        outsideBrief = false;
         std::vector<std::pair<std::string, double>> perSensorMs;
 
-        const auto measure = [](capture::uhd::Source& src, Arm& arm, auto&& during) {
+        const auto measure = [](FloatSource& src, Arm& arm, auto&& during) {
             const std::uint64_t ov0  = src.overflowEvents();
             const std::uint64_t dr0  = src.droppedSamples();
             const std::uint64_t sq0  = src.sequenceErrors();
@@ -2370,7 +2454,7 @@ int main(int argc, char** argv) {
             arm.gaps = g_gaps;
         };
 
-        const bool ran = withGraph(sourceSettings(kRate, defaultFreq(), truth.gainMinDb, sourcePort()), [&](capture::uhd::Source& src, auto&) {
+        const bool ran = withGraph(sourceSettings(kRate, defaultFreq(), truth.gainMinDb, sourcePort()), [&](FloatSource& src, auto&) {
             expect(waitForSamples(std::chrono::milliseconds(8000))) << "the stream starts";
             settle(1000);
             rateInForce = deviceRead(src, 0.0, [](uhd::usrp::multi_usrp& u) { return u.get_rx_rate(0); });
@@ -2544,7 +2628,7 @@ int main(int argc, char** argv) {
                 8 MS/s request reads as a 3.7 percent loss.
         */
         const auto&      truth = benchTruth();
-        const auto       ladder = capture::uhd::Source::sampleRatesFor(truth);
+        const auto       ladder = FloatSource::sampleRatesFor(truth);
         const double     kRate  = ladder.empty() ? 8.0e6 : ladder.back();
         constexpr int    kStallMs = 1000;
         double           rateInForce = 0.0;
@@ -2560,9 +2644,9 @@ int main(int argc, char** argv) {
         std::uint64_t droppedAtRead   = 0;
         std::uint64_t sequenceAtRead  = 0;
         std::size_t   frameSamples    = 0UZ;
-        capture::uhd::Source::EdgeWaits waits;
+        FloatSource::EdgeWaits waits;
 
-        const bool ran = withGraph(sourceSettings(kRate, defaultFreq(), truth.gainMinDb, sourcePort()), [&](capture::uhd::Source& src, auto&) {
+        const bool ran = withGraph(sourceSettings(kRate, defaultFreq(), truth.gainMinDb, sourcePort()), [&](FloatSource& src, auto&) {
             expect(waitForSamples(std::chrono::milliseconds(8000))) << "the stream starts";
             settle(500);
             rateInForce  = deviceRead(src, 0.0, [](uhd::usrp::multi_usrp& u) { return u.get_rx_rate(0); });
@@ -2640,7 +2724,7 @@ int main(int argc, char** argv) {
         std::vector<std::uint64_t> perRun;
 
         for (int run = 0; run < 3; ++run) {
-            const bool ran = withGraph(sourceSettings(2.0e6, defaultFreq(), 38.0, sourcePort()), [&](capture::uhd::Source&, auto&) {
+            const bool ran = withGraph(sourceSettings(2.0e6, defaultFreq(), 38.0, sourcePort()), [&](FloatSource&, auto&) {
                 expect(waitForSamples(std::chrono::milliseconds(6000))) << "the stream starts";
                 settle(300);
                 if (namesWhileRunning.empty()) {
@@ -2655,7 +2739,7 @@ int main(int argc, char** argv) {
         // A stop that arrives inside the seconds-long device open.
         resetCounters();
         gr::Graph flow;
-        auto&     src  = flow.emplaceBlock<capture::uhd::Source>(sourceSettings(2.0e6, defaultFreq(), 38.0, sourcePort()));
+        auto&     src  = flow.emplaceBlock<FloatSource>(sourceSettings(2.0e6, defaultFreq(), 38.0, sourcePort()));
         auto&     sink = flow.emplaceBlock<hw_sink>({{"name", std::string("host")}});
         expect(flow.connect<"out", "in">(src, sink).has_value()) << "the source wires to the sink";
         Scheduled scheduled;
@@ -2694,15 +2778,15 @@ int main(int argc, char** argv) {
         double      dcWithOff    = 0.0;
         double      dcWithOn     = 0.0;
 
-        const bool ran = withGraph(sourceSettings(2.0e6, bandFreq(), truth.gainMaxDb, sourcePort()), [&](capture::uhd::Source& src, auto&) {
+        const bool ran = withGraph(sourceSettings(2.0e6, bandFreq(), truth.gainMaxDb, sourcePort()), [&](FloatSource& src, auto&) {
             expect(waitForSamples(std::chrono::milliseconds(6000))) << "the stream starts";
             /*| trap: the daughterboard slot and the frontend name differ per model, so the
                     path is asked of the device rather than written out. A B2xx answers A:A
                     and an N-series with a WBX answers A:0.
             */
             std::ignore = deviceRead(src, false, [&](uhd::usrp::multi_usrp& u) {
-                const std::string dc = capture::uhd::Source::rxFacilityPath(u, "dc_offset/enable");
-                const std::string iq = capture::uhd::Source::rxFacilityPath(u, "iq_balance/enable");
+                const std::string dc = FloatSource::rxFacilityPath(u, "dc_offset/enable");
+                const std::string iq = FloatSource::rxFacilityPath(u, "iq_balance/enable");
                 frontendPath         = dc.empty() ? iq : dc;
                 auto tree            = u.get_device()->get_tree();
                 treeHasDc            = !dc.empty();
@@ -2745,7 +2829,7 @@ int main(int argc, char** argv) {
             return std::ranges::find_if(cs, [id](const auto& c) { return c.id == id; });
         };
         const capture::TruthContext ctx{.deviceParams = deviceArgs(), .sampleRate = 2.0e6, .centerFreq = bandFreq()};
-        const auto                  controls = capture::uhd::Source::describeControls(truth, ctx);
+        const auto                  controls = FloatSource::describeControls(truth, ctx);
         const auto                  dc       = named(controls, "DC_CORR");
         const auto                  iq       = named(controls, "IQ_CORR");
 
@@ -2788,7 +2872,7 @@ int main(int argc, char** argv) {
         expect(!ours.empty()) << "the selector names this radio by serial or by address";
 
         std::string enumerated;
-        for (const auto& [label, devstr] : capture::uhd::Source::enumerateDevices()) {
+        for (const auto& [label, devstr] : FloatSource::enumerateDevices()) {
             std::printf("device string: enumerated \"%s\" as \"%s\"\n", label.c_str(), devstr.c_str());
             if (devstr.find(ours) != std::string::npos) {
                 enumerated = devstr;
@@ -2799,8 +2883,8 @@ int main(int argc, char** argv) {
 
         capture::uhd::DeviceTruth plainTruth;
         capture::uhd::DeviceTruth keyedTruth;
-        const bool              plainOpens = capture::uhd::Source::probeTruth(deviceArgs(), plainTruth);
-        const bool              keyedOpens = capture::uhd::Source::probeTruth(enumerated, keyedTruth);
+        const bool              plainOpens = FloatSource::probeTruth(deviceArgs(), plainTruth);
+        const bool              keyedOpens = FloatSource::probeTruth(enumerated, keyedTruth);
 
         // The motherboard name a direct open reads, with no probe between.
         std::string directName;
@@ -2836,7 +2920,7 @@ int main(int argc, char** argv) {
         }
 
         const capture::TruthContext ctx{.deviceParams = deviceArgs(), .sampleRate = 2.0e6, .centerFreq = bandFreq()};
-        const auto                  controls = capture::uhd::Source::describeControls(truth, ctx);
+        const auto                  controls = FloatSource::describeControls(truth, ctx);
         const auto                  named    = [&controls](const char* id) {
             return std::ranges::find_if(controls, [id](const auto& c) { return c.id == id; });
         };
@@ -2879,7 +2963,7 @@ int main(int argc, char** argv) {
         */
         gr::property_map pinned = sourceSettings(2.0e6, bandFreq(), truth.gainMinDb, sourcePort());
         pinned["time_source"]   = truth.timeSource;
-        const bool ran = withGraph(std::move(pinned), [&](capture::uhd::Source& src, auto&) {
+        const bool ran = withGraph(std::move(pinned), [&](FloatSource& src, auto&) {
             expect(waitForSamples(std::chrono::milliseconds(6000))) << "the stream starts";
             const auto readback = [&src](const char* which) {
                 return deviceRead(src, std::string{}, [which](uhd::usrp::multi_usrp& u) { return std::string(which) == "clock" ? u.get_clock_source(0) : u.get_time_source(0); });
@@ -2906,7 +2990,7 @@ int main(int argc, char** argv) {
         std::string      onExternal, timeOnExternal, refOnExternal, readingOnExternal;
         gr::property_map external      = sourceSettings(2.0e6, bandFreq(), truth.gainMinDb, sourcePort());
         external["clock_source"]       = std::string("external");
-        const bool startedOnExternal = withGraph(std::move(external), [&](capture::uhd::Source& src, auto&) {
+        const bool startedOnExternal = withGraph(std::move(external), [&](FloatSource& src, auto&) {
             expect(waitForSamples(std::chrono::milliseconds(6000))) << "the stream starts on the external reference";
             onExternal     = deviceRead(src, std::string{}, [](uhd::usrp::multi_usrp& u) { return u.get_clock_source(0); });
             timeOnExternal = deviceRead(src, std::string{}, [](uhd::usrp::multi_usrp& u) { return u.get_time_source(0); });
@@ -2926,7 +3010,7 @@ int main(int argc, char** argv) {
         gr::property_map restore = sourceSettings(2.0e6, bandFreq(), truth.gainMinDb, sourcePort());
         restore["clock_source"]  = truth.clockSource;
         restore["time_source"]   = truth.timeSource;
-        const bool restored      = withGraph(std::move(restore), [&](capture::uhd::Source& src, auto&) {
+        const bool restored      = withGraph(std::move(restore), [&](FloatSource& src, auto&) {
             expect(waitForSamples(std::chrono::milliseconds(6000))) << "the stream starts on the reference the radio came up on";
             onRestored = deviceRead(src, std::string{}, [](uhd::usrp::multi_usrp& u) { return u.get_clock_source(0); });
         });
@@ -2978,7 +3062,7 @@ int main(int argc, char** argv) {
         }();
         bool             offsetRefused = false, boundedAccepted = false;
 
-        const bool ran = withGraph(sourceSettings(kRate, kCenter, truth.gainMaxDb, sourcePort()), [&](capture::uhd::Source& src, auto&) {
+        const bool ran = withGraph(sourceSettings(kRate, kCenter, truth.gainMaxDb, sourcePort()), [&](FloatSource& src, auto&) {
             expect(waitForSamples(std::chrono::milliseconds(6000))) << "the stream starts";
             // The automatic DC correction would remove the very spur this moves, so it is
             // written off for the measurement where the frontend carries one.
@@ -3023,7 +3107,7 @@ int main(int argc, char** argv) {
         expect(ran) << "the graph ran";
 
         const capture::TruthContext ctx{.deviceParams = deviceArgs(), .sampleRate = kRate, .centerFreq = kCenter};
-        for (const auto& c : capture::uhd::Source::describeControls(truth, ctx)) {
+        for (const auto& c : FloatSource::describeControls(truth, ctx)) {
             if (c.id == "LO_OFFSET") {
                 descMinHz       = c.min;
                 descMaxHz       = c.max;
@@ -3073,13 +3157,13 @@ int main(int argc, char** argv) {
                 the analog filter from get_rx_bandwidth.
         */
         const auto&                          truth   = benchTruth();
-        const double                         kRate   = capture::uhd::snapToLadder(8.0e6, capture::uhd::Source::sampleRatesFor(truth));
+        const double                         kRate   = capture::uhd::snapToLadder(8.0e6, FloatSource::sampleRatesFor(truth));
         const double                         kCenter = insideOrElse(2450.0e6);
         const std::array<double, 3>          offsets{0.0, 3.0e6, -2.0e6};
         std::array<FrontendReading, 3>       frontend{notRead(), notRead(), notRead()};
         std::array<double, 3>                tuned{}, center{}, filter{};
 
-        const bool ran = withGraph(sourceSettings(kRate, kCenter, truth.gainMinDb, sourcePort()), [&](capture::uhd::Source& src, auto&) {
+        const bool ran = withGraph(sourceSettings(kRate, kCenter, truth.gainMinDb, sourcePort()), [&](FloatSource& src, auto&) {
             expect(waitForSamples(std::chrono::milliseconds(6000))) << "the stream starts";
             for (std::size_t i = 0UZ; i < offsets.size(); ++i) {
                 if (i > 0UZ) {
@@ -3114,7 +3198,7 @@ int main(int argc, char** argv) {
                 settings writes. Nothing here raises the transmit gain.
         */
         const auto&                          truth   = transmitTruth();
-        const double                         kRate   = capture::uhd::snapToLadder(8.0e6, capture::uhd::Source::sampleRatesFor(benchTruth()));
+        const double                         kRate   = capture::uhd::snapToLadder(8.0e6, FloatSource::sampleRatesFor(benchTruth()));
         const double                         kCenter = insideOrElse(2450.0e6);
         const std::array<double, 3>          offsets{3.0e6, -2.0e6, 0.0};
         std::array<FrontendReading, 3>       frontend{notRead(), notRead(), notRead()};
@@ -3168,7 +3252,7 @@ int main(int argc, char** argv) {
                 restart.
         */
         const auto&           truth   = benchTruth();
-        const double          kRate   = capture::uhd::snapToLadder(8.0e6, capture::uhd::Source::sampleRatesFor(truth));
+        const double          kRate   = capture::uhd::snapToLadder(8.0e6, FloatSource::sampleRatesFor(truth));
         const double          kCenter = insideOrElse(2450.0e6);
         const double          kMoved  = insideOrElse(2460.0e6);
         const double          kOffset = capture::uhd::boundedLoOffsetHz(3.0e6, kRate);
@@ -3177,7 +3261,7 @@ int main(int argc, char** argv) {
         double                tunedTaken = 0.0, tunedMoved = 0.0, centerMoved = 0.0, settingMoved = 0.0;
         double                tunedRestarted = 0.0, centerRestarted = 0.0;
 
-        const bool ran = withGraph(sourceSettings(kRate, kCenter, truth.gainMinDb, sourcePort()), [&](capture::uhd::Source& src, auto& scheduled) {
+        const bool ran = withGraph(sourceSettings(kRate, kCenter, truth.gainMinDb, sourcePort()), [&](FloatSource& src, auto& scheduled) {
             expect(waitForSamples(std::chrono::milliseconds(6000))) << "the stream starts";
             taken = setControlOf(src, "LO_OFFSET", kOffset / 1e6);
             settle(500);
@@ -3233,7 +3317,7 @@ int main(int argc, char** argv) {
         FrontendReading       rfBefore = notRead(), rfAfter = notRead();
         double                tunedBefore = 0.0, tunedAfter = 0.0, centerAfter = 0.0;
 
-        const bool ran = withGraph(sourceSettings(kRate, kCenter, benchTruth().gainMinDb, sourcePort()), [&](capture::uhd::Source& src, auto&) {
+        const bool ran = withGraph(sourceSettings(kRate, kCenter, benchTruth().gainMinDb, sourcePort()), [&](FloatSource& src, auto&) {
             expect(waitForSamples(std::chrono::milliseconds(6000))) << "the stream starts";
             rfBefore    = frontendReading(src, capture::uhd::Direction::Receive);
             tunedBefore = src.tunedRfHz();
@@ -3247,7 +3331,7 @@ int main(int argc, char** argv) {
 
         gr::property_map withOffset = sourceSettings(kRate, kCenter, benchTruth().gainMinDb, sourcePort());
         withOffset.insert_or_assign("lo_offset", std::vector<double>{kOffset});
-        const std::string failure = startAlone<capture::uhd::Source>(std::move(withOffset));
+        const std::string failure = startAlone<FloatSource>(std::move(withOffset));
 
         std::printf("frontend top: the frontend's coverage ends at %.0f Hz; at %.0f Hz with no offset the tree's frontend %s, tunedRfHz %.3f Hz\n", *top, kCenter, frontendText(rfBefore).c_str(),
                     tunedBefore);
@@ -3271,7 +3355,7 @@ int main(int argc, char** argv) {
         std::uint64_t          overflowsSeen = 0;
 
         // The host clock as the tag source, the source a toggle left off gives.
-        const bool first = withGraph(sourceSettings(kRate, bandFreq(), truth.gainMinDb, sourcePort()), [&](capture::uhd::Source&, auto&) {
+        const bool first = withGraph(sourceSettings(kRate, bandFreq(), truth.gainMinDb, sourcePort()), [&](FloatSource&, auto&) {
             expect(waitForSamples(std::chrono::milliseconds(6000))) << "the stream starts";
             settle(1500);
         });
@@ -3285,7 +3369,7 @@ int main(int argc, char** argv) {
         }
 
         // The device clock as the tag source.
-        const bool second = withGraph(sourceSettings(kRate, bandFreq(), truth.gainMinDb, sourcePort()), [&](capture::uhd::Source& src, auto&) {
+        const bool second = withGraph(sourceSettings(kRate, bandFreq(), truth.gainMinDb, sourcePort()), [&](FloatSource& src, auto&) {
             expect(waitForSamples(std::chrono::milliseconds(6000))) << "the stream starts";
             expect(setControlOf(src, "DEVICE_TIME", 1.0)) << "the device-time toggle is accepted";
             /*| trap: on a radio with a pulse-per-second time source the device clock is set
@@ -3341,7 +3425,7 @@ int main(int argc, char** argv) {
                 that backlog by construction, so it measures the delivery and not the tag.
         */
         const auto&            truth  = benchTruth();
-        const auto             ladder = capture::uhd::Source::sampleRatesFor(truth);
+        const auto             ladder = FloatSource::sampleRatesFor(truth);
         const double           kRate  = capture::uhd::snapToLadder(8.0e6, ladder);
         constexpr int          kStallMs = 300;
         std::vector<TagRecord> tags;
@@ -3350,7 +3434,7 @@ int main(int argc, char** argv) {
 
         gr::property_map settings = sourceSettings(kRate, defaultFreq(), truth.gainMinDb, sourcePort());
         settings["time_tag_interval"]  = 0.25f;
-        const bool ran            = withGraph(std::move(settings), [&](capture::uhd::Source& src, auto&) {
+        const bool ran            = withGraph(std::move(settings), [&](FloatSource& src, auto&) {
             expect(waitForSamples(std::chrono::milliseconds(8000))) << "the stream starts";
             settle(1000);
             const long long shed0 = droppedOf(src);
@@ -3574,7 +3658,7 @@ int main(int argc, char** argv) {
 
         double rateBefore = 0.0, rateAfter = 0.0, clockBefore = 0.0, clockAfter = 0.0;
 
-        const bool ran = withGraph(sourceSettings(kRate, bandFreq(), benchTruth().gainMaxDb, sourcePort()), [&](capture::uhd::Source& src, auto&) {
+        const bool ran = withGraph(sourceSettings(kRate, bandFreq(), benchTruth().gainMaxDb, sourcePort()), [&](FloatSource& src, auto&) {
             expect(waitForSamples(std::chrono::milliseconds(6000))) << "the receive stream starts";
             g_accum.setBinFreq(kBin);
             resetPower();
@@ -3765,7 +3849,7 @@ int main(int argc, char** argv) {
                 std::string failure;
                 bool        firstStreams = false, firstRan = false;
                 if (!sinkFirst) {
-                    firstRan = withGraph(row.rxSourceFirst, [&](capture::uhd::Source&, auto&) {
+                    firstRan = withGraph(row.rxSourceFirst, [&](FloatSource&, auto&) {
                         expect(waitForSamples(std::chrono::milliseconds(6000))) << "the receive stream starts";
                         failure      = startAlone<capture::uhd::Sink>(row.txSourceFirst);
                         firstStreams = streams();
@@ -3773,7 +3857,7 @@ int main(int argc, char** argv) {
                 } else {
                     firstRan = withTxGraph(row.txSinkFirst, [&](capture::uhd::Sink& sink, auto&) {
                         expect(waitForDeviceUp(sink, std::chrono::seconds(10))) << "the sink starts";
-                        failure      = startAlone<capture::uhd::Source>(row.rxSinkFirst);
+                        failure      = startAlone<FloatSource>(row.rxSinkFirst);
                         firstStreams = sink.deviceUp();
                     });
                 }
@@ -3795,7 +3879,7 @@ int main(int argc, char** argv) {
         if (otherName.empty()) {
             std::printf("live: the radio offers no clock source other than \"%s\"; no reference write is tried\n", truth.clockSource.c_str());
         }
-        const bool ran = withGraph(rxWith({}), [&](capture::uhd::Source& src, auto&) {
+        const bool ran = withGraph(rxWith({}), [&](FloatSource& src, auto&) {
             expect(waitForSamples(std::chrono::milliseconds(6000))) << "the receive stream starts";
             const bool sinkRan = withTxGraph(txWith({}), [&](capture::uhd::Sink& sink, auto&) {
                 expect(waitForDeviceUp(sink, std::chrono::seconds(10))) << "the sink starts beside the source";
@@ -3849,7 +3933,7 @@ int main(int argc, char** argv) {
         bool        sinkUp  = false;
         const bool  sinkRan = withTxGraph(sinkSettings(7.68e6, freq, {}), [&](capture::uhd::Sink& sink, auto&) {
             expect(waitForDeviceUp(sink, std::chrono::seconds(10))) << "the sink starts";
-            built  = startAlone<capture::uhd::Source>(sourceSettings(2.0e6, freq, 38.0, sourcePort()));
+            built  = startAlone<FloatSource>(sourceSettings(2.0e6, freq, 38.0, sourcePort()));
             sinkUp = sink.deviceUp();
         });
         capture::uhd::awaitReleases();
@@ -3861,7 +3945,7 @@ int main(int argc, char** argv) {
         std::string written;
         double      sourceRate = 0.0;
         bool        sourceOn   = false;
-        const bool  sourceRan  = withGraph(sourceSettings(coerced, freq, 38.0, sourcePort()), [&](capture::uhd::Source& src, auto&) {
+        const bool  sourceRan  = withGraph(sourceSettings(coerced, freq, 38.0, sourcePort()), [&](FloatSource& src, auto&) {
             expect(waitForSamples(std::chrono::milliseconds(6000))) << "the receive stream starts";
             sourceRate = deviceRead(src, 0.0, [](uhd::usrp::multi_usrp& u) { return u.get_rx_rate(0); });
             written    = startAlone<capture::uhd::Sink>(sinkSettings(7.68e6, freq, {}));
@@ -3892,12 +3976,12 @@ int main(int argc, char** argv) {
             settle(500);
             return g_samples.load() > before;
         };
-        const auto clockOf = [](capture::uhd::Source& src) { return deviceRead(src, 0.0, [](uhd::usrp::multi_usrp& u) { return u.get_master_clock_rate(0); }); };
+        const auto clockOf = [](FloatSource& src) { return deviceRead(src, 0.0, [](uhd::usrp::multi_usrp& u) { return u.get_master_clock_rate(0); }); };
 
         std::string moved;
         double      clockBefore = 0.0, clockAfter = 0.0;
         bool        sourceOn    = false;
-        const bool  sourceRan   = withGraph(sourceSettings(2.0e6, freq, 38.0, sourcePort()), [&](capture::uhd::Source& src, auto&) {
+        const bool  sourceRan   = withGraph(sourceSettings(2.0e6, freq, 38.0, sourcePort()), [&](FloatSource& src, auto&) {
             expect(waitForSamples(std::chrono::milliseconds(6000))) << "the receive stream starts";
             clockBefore = clockOf(src);
             moved       = startAlone<capture::uhd::Sink>(sinkSettings(3.0e6, freq, {}));
@@ -3916,7 +4000,7 @@ int main(int argc, char** argv) {
         double      sharedClock = 0.0;
         const bool  sinkRan     = withTxGraph(sinkSettings(3.0e6, freq, {}), [&](capture::uhd::Sink& sink, auto&) {
             expect(waitForDeviceUp(sink, std::chrono::seconds(10))) << "the sink starts";
-            joined = withGraph(sourceSettings(2.0e6, freq, 38.0, sourcePort()), [&](capture::uhd::Source& src, auto&) {
+            joined = withGraph(sourceSettings(2.0e6, freq, 38.0, sourcePort()), [&](FloatSource& src, auto&) {
                          expect(waitForSamples(std::chrono::milliseconds(6000))) << "the joined source streams";
                          sharedClock = clockOf(src);
                      })
@@ -3938,7 +4022,7 @@ int main(int argc, char** argv) {
         bool        sinkOn = false;
         const bool  ran    = withTxGraph(sinkSettings(7.68e6, freq, {}), [&](capture::uhd::Sink& sink, auto&) {
             expect(waitForDeviceUp(sink, std::chrono::seconds(10))) << "the sink starts";
-            twoChannels = startAlone<capture::uhd::Source>(twoChannelSettings(2.0e6, freq, 38.0, {"RX2", "RX2"}));
+            twoChannels = startAlone<FloatSource>(twoChannelSettings(2.0e6, freq, 38.0, {"RX2", "RX2"}));
             sinkOn      = sink.deviceUp();
         });
         capture::uhd::awaitReleases();
@@ -4001,7 +4085,7 @@ int main(int argc, char** argv) {
         gr::property_map     settings = sourceSettings(2.0e6, bandFreq(), truth.gainMinDb, sourcePort());
         settings.insert_or_assign("clock_source", std::string("gpsdo"));
         settings.insert_or_assign("time_source", std::string("gpsdo"));
-        const bool ran = withGraph(std::move(settings), [&](capture::uhd::Source& src, auto&) {
+        const bool ran = withGraph(std::move(settings), [&](FloatSource& src, auto&) {
             expect(waitForSamples(std::chrono::milliseconds(6000))) << "the stream starts";
             clockSource = deviceRead(src, std::string{}, [](uhd::usrp::multi_usrp& u) { return u.get_clock_source(0); });
             timeSource  = deviceRead(src, std::string{}, [](uhd::usrp::multi_usrp& u) { return u.get_time_source(0); });
@@ -4010,7 +4094,7 @@ int main(int argc, char** argv) {
             for (int i = 0; i < kEdges; ++i) {
                 gpsSeconds.push_back(deviceRead(src, 0.0, [](uhd::usrp::multi_usrp& u) {
                     const auto reading = u.get_mboard_sensor("gps_time", 0);
-                    return static_cast<double>(capture::uhd::Source::wholeSecondsFrom(reading.value).value_or(0));
+                    return static_cast<double>(FloatSource::wholeSecondsFrom(reading.value).value_or(0));
                 }));
                 lastPps.push_back(deviceRead(src, 0.0, [](uhd::usrp::multi_usrp& u) { return u.get_time_last_pps(0).get_real_secs(); }));
             }
@@ -4040,14 +4124,14 @@ int main(int argc, char** argv) {
                 above the sc16 ladder's top exactly where the link is the limit.
         */
         const auto&  truth    = benchTruth();
-        const auto   wide     = capture::uhd::Source::sampleRatesFor(truth, "sc16");
-        const auto   narrow   = capture::uhd::Source::sampleRatesFor(truth, "sc8");
+        const auto   wide     = FloatSource::sampleRatesFor(truth, "sc16");
+        const auto   narrow   = FloatSource::sampleRatesFor(truth, "sc8");
         const double sc16Top  = wide.empty() ? 0.0 : wide.back();
         const double sc8Top   = narrow.empty() ? 0.0 : narrow.back();
         std::printf("wire format: the sc16 ladder tops out at %.0f S/s and the sc8 one at %.0f S/s\n", sc16Top, sc8Top);
 
         const capture::TruthContext ctx{.deviceParams = deviceArgs(), .sampleRate = 2.0e6, .centerFreq = defaultFreq()};
-        const auto                  controls = capture::uhd::Source::describeControls(truth, ctx);
+        const auto                  controls = FloatSource::describeControls(truth, ctx);
         const auto                  wire     = std::ranges::find_if(controls, [](const auto& c) { return c.id == "WIRE_FORMAT"; });
         expect(wire != controls.end()) << "the wire format is a control";
         if (wire == controls.end()) {
@@ -4065,7 +4149,7 @@ int main(int argc, char** argv) {
             double        achieved    = 0.0;
             std::uint64_t got         = 0;
             double        seconds     = 0.0;
-            const bool    ran         = withGraph(std::move(settings), [&](capture::uhd::Source& src, auto&) {
+            const bool    ran         = withGraph(std::move(settings), [&](FloatSource& src, auto&) {
                 if (!waitForSamples(std::chrono::milliseconds(8000))) {
                     return;
                 }
@@ -4099,7 +4183,7 @@ int main(int argc, char** argv) {
         bool        formatTaken    = true;
         double      rateAfterWrite = 0.0;
         std::uint64_t arrivedAfter = 0;
-        const bool    stillRuns    = withGraph(sourceSettings(sc16Top, defaultFreq(), truth.gainMinDb, sourcePort()), [&](capture::uhd::Source& src, auto&) {
+        const bool    stillRuns    = withGraph(sourceSettings(sc16Top, defaultFreq(), truth.gainMinDb, sourcePort()), [&](FloatSource& src, auto&) {
             expect(waitForSamples(std::chrono::milliseconds(8000))) << "the stream starts at the top of the sc16 ladder";
             formatTaken   = setControlOf(src, "WIRE_FORMAT", 1.0);
             std::ignore   = src.set(gr::property_map{{"wire_format", std::string("sc8")}, {"sample_rate", sc8Top}});
@@ -4134,7 +4218,7 @@ int main(int argc, char** argv) {
         for (const auto& [format, level] : {std::pair{std::string("sc16"), &levelSc16}, std::pair{std::string("sc8"), &levelSc8}}) {
             gr::property_map settings = sourceSettings(kLevelRate, defaultFreq(), truth.gainMaxDb, sourcePort());
             settings["wire_format"]   = format;
-            const bool measured       = withGraph(std::move(settings), [&](capture::uhd::Source&, auto&) {
+            const bool measured       = withGraph(std::move(settings), [&](FloatSource&, auto&) {
                 expect(waitForSamples(std::chrono::milliseconds(8000))) << "the stream starts";
                 settle(2000); // the frontend's own correction loop settles first
                 *level = dbfsOver(2.0);
@@ -4160,7 +4244,7 @@ int main(int argc, char** argv) {
         const auto  latencyOf = [&truth](int afterMs) {
             resetCounters();
             gr::Graph flow;
-            auto&     src  = flow.emplaceBlock<capture::uhd::Source>(sourceSettings(2.0e6, defaultFreq(), truth.gainMinDb, sourcePort()));
+            auto&     src  = flow.emplaceBlock<FloatSource>(sourceSettings(2.0e6, defaultFreq(), truth.gainMinDb, sourcePort()));
             auto&     sink = flow.emplaceBlock<hw_sink>({{"name", std::string("host")}});
             expect(flow.connect<"out", "in">(src, sink).has_value()) << "the source wires to the sink";
             Scheduled scheduled;
@@ -4182,7 +4266,7 @@ int main(int argc, char** argv) {
                 this is the part the source owns.
         */
         double teardownMs = 0.0;
-        const bool tornDown = withGraph(sourceSettings(2.0e6, defaultFreq(), truth.gainMinDb, sourcePort()), [&](capture::uhd::Source& src, auto&) {
+        const bool tornDown = withGraph(sourceSettings(2.0e6, defaultFreq(), truth.gainMinDb, sourcePort()), [&](FloatSource& src, auto&) {
             expect(waitForSamples(std::chrono::milliseconds(6000))) << "the stream starts";
             settle(500);
             const auto t0 = Clock::now();
@@ -4224,14 +4308,14 @@ int main(int argc, char** argv) {
                 takes the rate written while the block is stopped.
         */
         const auto&  truth  = benchTruth();
-        const auto   ladder = capture::uhd::reachableRatesFor(truth).empty() ? capture::uhd::Source::sampleRatesFor(truth) : capture::uhd::reachableRatesFor(truth);
+        const auto   ladder = capture::uhd::reachableRatesFor(truth).empty() ? FloatSource::sampleRatesFor(truth) : capture::uhd::reachableRatesFor(truth);
         const double first  = capture::uhd::snapToLadder(2.0e6, ladder);
         const double second = capture::uhd::snapToLadder(8.0e6, ladder);
         double       deviceRate = 0.0, settingRate = 0.0, nextStartRate = 0.0;
         std::uint64_t gapMarkers = 0, rateTags = 0, arrived = 0;
         double        seconds = 0.0;
 
-        const bool ran = withGraph(sourceSettings(first, defaultFreq(), truth.gainMinDb, sourcePort()), [&](capture::uhd::Source& src, auto&) {
+        const bool ran = withGraph(sourceSettings(first, defaultFreq(), truth.gainMinDb, sourcePort()), [&](FloatSource& src, auto&) {
             expect(waitForSamples(std::chrono::milliseconds(8000))) << "the stream starts";
             settle(1000);
             const std::uint64_t gaps0 = g_overflowTags.load();
@@ -4248,7 +4332,7 @@ int main(int argc, char** argv) {
             settingRate = src.settings.sample_rate.value;
         });
         expect(ran) << "the graph ran";
-        const bool again = withGraph(sourceSettings(second, defaultFreq(), truth.gainMinDb, sourcePort()), [&](capture::uhd::Source& src, auto&) {
+        const bool again = withGraph(sourceSettings(second, defaultFreq(), truth.gainMinDb, sourcePort()), [&](FloatSource& src, auto&) {
             expect(waitForSamples(std::chrono::milliseconds(8000))) << "the stream starts again";
             nextStartRate = deviceRead(src, 0.0, [](uhd::usrp::multi_usrp& u) { return u.get_rx_rate(0); });
         });
@@ -4274,7 +4358,7 @@ int main(int argc, char** argv) {
                 and not controls; a write while the device is open reaches nothing.
         */
         const auto&      truth  = benchTruth();
-        const auto       ladder = capture::uhd::Source::sampleRatesFor(truth);
+        const auto       ladder = FloatSource::sampleRatesFor(truth);
         const double     kRate  = ladder.empty() ? 8.0e6 : ladder.back();
         constexpr int    kStallMs = 300;
         constexpr double kSmallBuffer = 2.0 * 1024.0 * 1024.0;
@@ -4284,7 +4368,7 @@ int main(int argc, char** argv) {
             if (buffSize > 0.0) {
                 settings["recv_buff_size"] = buffSize;
             }
-            return withGraph(std::move(settings), [&](capture::uhd::Source& src, auto&) {
+            return withGraph(std::move(settings), [&](FloatSource& src, auto&) {
                 if (!waitForSamples(std::chrono::milliseconds(8000))) {
                     return;
                 }
@@ -4328,7 +4412,7 @@ int main(int argc, char** argv) {
         std::vector<std::size_t> markers;
         gr::property_map       everyBlock = sourceSettings(frameRate, defaultFreq(), truth.gainMinDb, sourcePort());
         everyBlock["time_tag_interval"]        = 0.0f;
-        const bool framesRan              = withGraph(std::move(everyBlock), [&](capture::uhd::Source& src, auto&) {
+        const bool framesRan              = withGraph(std::move(everyBlock), [&](FloatSource& src, auto&) {
             if (!waitForSamples(std::chrono::milliseconds(8000))) {
                 return;
             }
@@ -4400,7 +4484,7 @@ int main(int argc, char** argv) {
             settings["device_parameter"] = selector;
             settings["recv_frame_size"]  = frameBytes;
             Open       out;
-            const bool ran = withGraph(std::move(settings), [&](capture::uhd::Source& src, auto&) {
+            const bool ran = withGraph(std::move(settings), [&](FloatSource& src, auto&) {
                 if (waitForSamples(std::chrono::milliseconds(8000))) {
                     out.frame = src.recvFrameSamples();
                     out.depth = src.recvDepth();
@@ -4489,7 +4573,7 @@ int main(int argc, char** argv) {
             bool         taken      = true;
             double       clockAfter = 0.0;
             std::string  addressKey;
-            const bool   ran = withGraph(sourceSettings(2.0e6, defaultFreq(), truth.gainMinDb, sourcePort()), [&](capture::uhd::Source& src, auto&) {
+            const bool   ran = withGraph(sourceSettings(2.0e6, defaultFreq(), truth.gainMinDb, sourcePort()), [&](FloatSource& src, auto&) {
                 expect(waitForSamples(std::chrono::milliseconds(6000))) << "the stream starts";
                 taken      = setControlOf(src, "MASTER_CLOCK", pickMHz);
                 addressKey = src.openAddress().get("master_clock_rate", "");
@@ -4505,7 +4589,7 @@ int main(int argc, char** argv) {
         if (!clockIsProgrammable(truth) || ladder.empty()) {
             std::printf("master clock: this radio's clock is fixed, so there is no control to offer\n");
             const capture::TruthContext ctx{.deviceParams = deviceArgs(), .sampleRate = 2.0e6, .centerFreq = defaultFreq()};
-            const auto                  controls = capture::uhd::Source::describeControls(truth, ctx);
+            const auto                  controls = FloatSource::describeControls(truth, ctx);
             expect(std::ranges::find_if(controls, [](const auto& c) { return c.id == "MASTER_CLOCK"; }) == controls.end()) << "and none is offered";
             return;
         }
@@ -4520,7 +4604,7 @@ int main(int argc, char** argv) {
 
         gr::property_map pinned       = sourceSettings(wantRate, defaultFreq(), truth.gainMinDb, sourcePort());
         pinned["master_clock_rate"]   = pickMHz * 1e6;
-        const bool first = withGraph(pinned, [&](capture::uhd::Source& src, auto&) {
+        const bool first = withGraph(pinned, [&](FloatSource& src, auto&) {
             expect(waitForSamples(std::chrono::milliseconds(6000))) << "the stream starts";
             clockAtStart = deviceRead(src, 0.0, [](uhd::usrp::multi_usrp& u) { return u.get_master_clock_rate(0); });
             rateAtStart  = deviceRead(src, 0.0, [](uhd::usrp::multi_usrp& u) { return u.get_rx_rate(0); });
@@ -4544,7 +4628,7 @@ int main(int argc, char** argv) {
         */
         gr::property_map unmet     = sourceSettings(2.0e6, defaultFreq(), truth.gainMinDb, sourcePort());
         unmet["master_clock_rate"] = pickMHz * 1e6;
-        const std::string failure  = startAlone<capture::uhd::Source>(std::move(unmet));
+        const std::string failure  = startAlone<FloatSource>(std::move(unmet));
 
         std::printf("master clock: a start asking %.2f MHz and %.0f S/s runs %.0f Hz and %.0f S/s\n", pickMHz, wantRate, clockAtStart, rateAtStart);
         std::printf("master clock: on the running source, MASTER_CLOCK %.2f answered %d, %.2f answered %d, the automatic entry answered %d; the device then runs %.0f Hz and %.0f S/s, master_clock_rate reads %.0f, %llu rate tag(s)\n",

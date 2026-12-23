@@ -3,7 +3,7 @@
 #
 # The files the last import from libcapture placed in this tree, one path per line.
 # extract/copy.py writes this file and reads it at the next import.
-# This copy is of libcapture as of 2026-12-17, at "uhd, ad9361: the packages hold on GNU Radio 4 main", its last change to these files.
+# This copy is of libcapture as of 2026-12-22, at "uhd: the source gives complex float or complex 16-bit samples", its last change to these files.
 uhd/CMakeLists.txt
 uhd/README.md
 uhd/include/capture/uhd/Device.hpp
@@ -48,6 +48,7 @@ common/include/capture/common/Threading.hpp
 common/radio/check.py
 common/radio/labels.yaml
 common/src/common/DiscoveryLibrary.cpp
+common/test/support/BothForms.hpp
 common/test/support/Built.hpp
 common/test/support/Cases.hpp
 common/test/support/Description.hpp

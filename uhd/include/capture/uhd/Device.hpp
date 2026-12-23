@@ -26,6 +26,7 @@
 #include <charconv>
 #include <chrono>
 #include <cmath>
+#include <complex>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -393,6 +394,21 @@ inline const std::vector<std::string>& wireFormats() {
 
 // The wire format named, where a streamer is built for it, and sc16 otherwise.
 inline std::string validWireFormat(const std::string& wanted) { return std::ranges::find(wireFormats(), wanted) == wireFormats().end() ? std::string("sc16") : wanted; }
+
+/*| contract: the left shift that puts the sc16 host samples of a receive streamer at the level
+        of the sc16 wire format: eight for a USRP1 on the sc8 wire, zero for every other pair.
+    frame: libuhd's converter from an sc8 wire to sc16 host samples multiplies each part by the
+        streamer's scalar times 32767, which is 256 times the correction of the DSP's gain, for
+        every radio but the USRP1. The converter of the USRP1 copies the 8-bit part.
+    verified-by: controls.uhd-an-sc8-wire-reads-at-the-level-of-sc16
+*/
+inline int hostShiftFor(std::string_view deviceKind, std::string_view wireFormat) { return deviceKind == "USRP1 Device" && wireFormat == "sc8" ? 8 : 0; }
+
+inline void shiftLeft(std::span<std::complex<std::int16_t>> samples, int shift) {
+    for (std::complex<std::int16_t>& s : samples) {
+        s = {static_cast<std::int16_t>(s.real() << shift), static_cast<std::int16_t>(s.imag() << shift)};
+    }
+}
 
 /*| contract: the center frequency to state for a tuner that reads heldHz, under the correction
         in force. It is the read-back carried back into the frame the caller asks in, so the two

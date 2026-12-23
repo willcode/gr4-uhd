@@ -77,6 +77,7 @@ if(CAPTURE_UHD_FOUND)
           controls.uhd-a-gap-marker-counts-what-the-stamps-measure
           controls.uhd-stamps-off-the-sample-grid-count-only-lost-samples
           controls.uhd-a-receive-asks-for-whole-frames
+          controls.uhd-a-reader-of-the-whole-edge-gets-it controls.uhd-a-reader-that-keeps-up-gets-whole-frames
           controls.uhd-a-refused-clock-range-keeps-the-clock controls.uhd-the-transport-keys-follow-the-direction
           controls.uhd-reads-a-disciplined-second controls.uhd-device-listing-names-one-unit-each
           controls.uhd-the-source-rate-answers-for-two-radios controls.uhd-a-refused-filter-write-states-no-width
@@ -88,6 +89,8 @@ if(CAPTURE_UHD_FOUND)
           controls.uhd-a-channel-list-is-checked-before-the-open controls.uhd-two-channels-share-the-ladder
           controls.uhd-a-two-channel-start-is-timed controls.uhd-each-channel-takes-its-own-antenna
           controls.uhd-the-truth-is-read-on-the-channel-named controls.uhd-two-channels-reach-both-ports
+          controls.uhd-the-streamer-hands-over-the-samples-of-the-form
+          controls.uhd-an-sc8-wire-reads-at-the-level-of-sc16
           controls.uhd-a-radio-stating-clocks-above-the-converter-picks
           controls.uhd-a-product-table-offers-the-clocks-of-a-fixed-clock-radio
           controls.uhd-a-start-names-each-value-the-device-does-not-run
@@ -211,7 +214,7 @@ endif()
 option(CAPTURE_HW_UHD "Build the USRP cases that open a radio" OFF)
 if(CAPTURE_HW_UHD AND CAPTURE_UHD_FOUND)
   set(CAPTURE_HW_UHD_CASES
-      uhd.open-stream-close uhd.rate-ladder uhd.tuning-and-range uhd.frequency-correction-sign
+      uhd.open-stream-close uhd.the-16-bit-form-streams-at-the-level-of-the-float-form uhd.rate-ladder uhd.tuning-and-range uhd.frequency-correction-sign
       uhd.gain uhd.hardware-information uhd.agc uhd.antenna uhd.receive-side uhd.analog-bandwidth uhd.sensors
       uhd.sensor-sweep-beside-a-stream
       uhd.overflow-under-a-stalled-consumer uhd.teardown-and-restart

@@ -1971,12 +1971,12 @@ int main(int argc, char** argv) {
         expect(second.rateToWrite(2.0e6) == 30.72e6 / 16.0) << "so a sink opened beside a source that fixed the clock snaps to that clock's ladder";
 
         // The source's address carries a key the caller typed into the device string as well.
-        capture::uhd::Source typed{};
+        capture::uhd::Source<std::complex<float>> typed{};
         typed.settings.device_parameter = std::string("type=b200,master_clock_rate=30.72e6");
         typed._openTruth       = b205;
         typed.takeClockInForceLocked();
         expect(typed.rateToWrite(2.0e6) == 30.72e6 / 16.0) << "the receive ladder is the fixed clock's too";
-        capture::uhd::Source unpinned{};
+        capture::uhd::Source<std::complex<float>> unpinned{};
         unpinned.settings.device_parameter = std::string("type=b200");
         unpinned._openTruth       = b205;
         unpinned.takeClockInForceLocked();
@@ -2102,7 +2102,8 @@ int main(int argc, char** argv) {
     });
 
     cases("sink.uhd-both-blocks-declare-their-labels", [] {
-        capture::test::expectLabels<capture::uhd::Source>({"family/uhd", "role/source", "holds/device", "ingests/rf", "ingests/time"});
+        capture::test::expectLabels<capture::uhd::Source<std::complex<float>>>({"family/uhd", "role/source", "holds/device", "ingests/rf", "ingests/time"});
+        capture::test::expectLabels<capture::uhd::Source<std::complex<std::int16_t>>>({"family/uhd", "role/source", "holds/device", "ingests/rf", "ingests/time"});
         capture::test::expectLabels<capture::uhd::Sink>({"family/uhd", "role/sink", "holds/device", "emits/rf", "ingests/time"});
     });
 

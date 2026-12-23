@@ -13,6 +13,7 @@
 #include <capture/uhd/Sink.hpp>
 #include <capture/uhd/Source.hpp>
 
+#include "support/BothForms.hpp"
 #include "support/Cases.hpp"
 #include "support/Losses.hpp"
 #include "support/PublishOrder.hpp"
@@ -25,6 +26,7 @@
 #include "PlaceholderHandle.hpp"
 #include "UnparsedAddress.hpp"
 
+#include <uhd/convert.hpp>
 #include <uhd/stream.hpp>
 #include <uhd/types/dict.hpp>
 #include <uhd/types/metadata.hpp>
@@ -244,6 +246,32 @@ struct TreeStandIn : TruthStandIn {
     ::uhd::meta_range_t get_tx_rates(std::size_t) const { return clockRates(); }
 };
 
+using CF32 = std::complex<float>;
+using CI16 = std::complex<std::int16_t>;
+
+// The form a case takes whose subject does not depend on the sample type.
+using FloatSource = capture::uhd::Source<CF32>;
+
+using capture::test::inBothForms;
+
+/*| contract: run libuhd's own converter from a wire format to host samples of T over the words
+        given, at the scalar given, and answer the samples.
+    frame: a streamer picks its converter by the same pair of names, and by no other property.
+*/
+template <typename T, typename Word>
+std::vector<T> converted(const std::string& wire, const std::vector<Word>& words, std::size_t samples, double scalar) {
+    ::uhd::convert::id_type id;
+    id.input_format          = wire;
+    id.num_inputs            = 1UZ;
+    id.output_format         = capture::uhd::Source<T>::kHostFormat;
+    id.num_outputs           = 1UZ;
+    const auto     converter = ::uhd::convert::get_converter(id)();
+    std::vector<T> out(samples);
+    converter->set_scalar(scalar);
+    converter->conv(words.data(), out.data(), samples);
+    return out;
+}
+
 /*| role: a stand-in for a receive streamer that hands the source's consumer loop the blocks it
         was given, each stamped from whole master-clock ticks as UHD stamps a packet. A receive
         that asks for less than the rest of a block takes what it asked for, and the next one
@@ -256,13 +284,13 @@ struct StampedStream : ::uhd::rx_streamer {
         long long   ticks   = 0; // the master-clock tick of the block's first sample
         std::size_t samples = 0UZ;
     };
-    capture::uhd::Source& src;
+    FloatSource& src;
     double                clockHz;
     std::vector<Block>    blocks;
     std::size_t           next  = 0UZ;
     std::size_t           taken = 0UZ; // the samples of blocks[next] already handed over
 
-    StampedStream(capture::uhd::Source& source, double clock, std::vector<Block> given) : src(source), clockHz(clock), blocks(std::move(given)) {}
+    StampedStream(FloatSource& source, double clock, std::vector<Block> given) : src(source), clockHz(clock), blocks(std::move(given)) {}
 
     std::size_t get_num_channels() const override { return 1UZ; }
     std::size_t get_max_num_samps() const override { return 2040UZ; }
@@ -305,7 +333,7 @@ struct StampedRun {
 
 StampedRun runStamped(double clockHz, double firstRateHz, std::vector<StampedStream::Block> blocks) {
     using namespace boost::ut;
-    capture::uhd::Source            src{};
+    FloatSource            src{};
     gr::PortIn<std::complex<float>> reader;
     expect(src.out.connect(reader).has_value()) << "the markers reach a reader";
     src.settings.sample_rate = firstRateHz;
@@ -329,20 +357,57 @@ StampedRun runStamped(double clockHz, double firstRateHz, std::vector<StampedStr
     return run;
 }
 
+/*| role: a stand-in for a receive streamer that fills every receive whole with samples numbered
+        from zero, across the frames of a B205mini, and keeps the size of each. ahead runs before
+        each receive. No device is opened.
+*/
+struct NumberedStream : ::uhd::rx_streamer {
+    double                   rateHz;
+    std::function<void()>    ahead;
+    std::vector<std::size_t> sizes;
+    std::size_t              handedOver = 0UZ;
+
+    explicit NumberedStream(double rate) : rateHz(rate) {}
+
+    std::size_t get_num_channels() const override { return 1UZ; }
+    std::size_t get_max_num_samps() const override { return 4086UZ; }
+    std::size_t recv(const buffs_type& buffs, const std::size_t nsamps, ::uhd::rx_metadata_t& md, const double, const bool) override {
+        if (ahead) {
+            ahead();
+        }
+        md.reset();
+        auto* out = static_cast<std::complex<float>*>(buffs[0]);
+        for (std::size_t i = 0UZ; i < nsamps; ++i) {
+            out[i] = {static_cast<float>(handedOver + i), 0.0f};
+        }
+        md.has_time_spec = true;
+        md.time_spec     = ::uhd::time_spec_t::from_ticks(static_cast<long long>(handedOver), rateHz);
+        handedOver += nsamps;
+        sizes.push_back(nsamps);
+        return nsamps;
+    }
+    void issue_stream_cmd(const ::uhd::stream_cmd_t&) override {}
+    void post_input_action(const std::shared_ptr<::uhd::rfnoc::action_info>&, const std::size_t) override {}
+#if UHD_VERSION >= 4110000
+    ::uhd::device_addr_t get_stream_info(const std::size_t) const override { return {}; }
+#endif
+};
+
 /*| role: a stand-in for a receive streamer over two channels. Each receive fills the first
         buffer with ones and the second with twos, up to one frame, and stamps the block at the
         samples handed over so far. After the given number of receives it asks the loop to stop.
         It counts the receives that handed it other than two buffers. No device is opened.
 */
+template <typename T>
 struct TwoChannelStream : ::uhd::rx_streamer {
-    capture::uhd::Source& src;
-    std::size_t           receives;
-    double                rateHz;
-    std::size_t           taken       = 0UZ;
-    std::size_t           handedOver  = 0UZ;
-    std::size_t           notTwoBuffs = 0UZ;
+    capture::uhd::Source<T>& src;
+    std::size_t              receives;
+    double                   rateHz;
+    std::size_t              taken       = 0UZ;
+    std::size_t              handedOver  = 0UZ;
+    std::size_t              notTwoBuffs = 0UZ;
 
-    TwoChannelStream(capture::uhd::Source& source, std::size_t count, double rate) : src(source), receives(count), rateHz(rate) {}
+    TwoChannelStream(capture::uhd::Source<T>& source, std::size_t count, double rate) : src(source), receives(count), rateHz(rate) {}
 
     std::size_t get_num_channels() const override { return 2UZ; }
     std::size_t get_max_num_samps() const override { return 1000UZ; }
@@ -358,8 +423,8 @@ struct TwoChannelStream : ::uhd::rx_streamer {
             return 0UZ;
         }
         const std::size_t n = std::min(nsamps, get_max_num_samps());
-        std::fill_n(static_cast<std::complex<float>*>(buffs[0]), n, std::complex<float>{1.0f, 0.0f});
-        std::fill_n(static_cast<std::complex<float>*>(buffs[1]), n, std::complex<float>{2.0f, 0.0f});
+        std::fill_n(static_cast<T*>(buffs[0]), n, T{1, 0});
+        std::fill_n(static_cast<T*>(buffs[1]), n, T{2, 0});
         md.has_time_spec = true;
         md.time_spec     = ::uhd::time_spec_t::from_ticks(static_cast<long long>(handedOver), rateHz);
         handedOver += n;
@@ -376,9 +441,22 @@ struct TwoChannelStream : ::uhd::rx_streamer {
 /*| role: the source with its lifecycle state set to RUNNING by hand, so its consumer loop
         publishes without a start that opens a device.
 */
-struct RunningSource : capture::uhd::Source {
+template <typename T>
+struct RunningSource : capture::uhd::Source<T> {
     void markState(gr::lifecycle::State state) { gr::atomic_ref(this->_state).store_release(state); }
 };
+
+// A running source over the stand-in, its out on an edge of the given length that reader reads.
+void openEdge(RunningSource<CF32>& src, gr::PortIn<std::complex<float>>& reader, std::size_t edgeSamples, const std::shared_ptr<NumberedStream>& stream) {
+    using namespace boost::ut;
+    expect(fatal(src.out.resizeBuffer(edgeSamples).has_value() && src.out.connect(reader).has_value())) << "the edge is made";
+    expect(fatal(src.out.streamWriter().buffer().size() == edgeSamples)) << "at the length asked";
+    src.settings.sample_rate = stream->rateHz;
+    src._rateInForceHz.store(stream->rateHz);
+    src._stream = stream;
+    src.markState(gr::lifecycle::State::RUNNING);
+    src._consumer.clearStop();
+}
 
 /*| role: what one reader of a source port took: the samples, whether every one held the value
         the port's channel was filled with, and the stream index and keys of every tag.
@@ -389,11 +467,12 @@ struct PortTake {
     std::vector<std::pair<std::size_t, std::string>> tags;
 };
 
-PortTake takeFrom(gr::PortIn<std::complex<float>>& reader, std::complex<float> filled) {
+template <typename T>
+PortTake takeFrom(gr::PortIn<T>& reader, T filled) {
     PortTake    take;
     auto        data = reader.streamReader().get(reader.streamReader().available());
     take.samples     = data.size();
-    take.allEqual    = std::ranges::all_of(data, [filled](std::complex<float> s) { return s == filled; });
+    take.allEqual    = std::ranges::all_of(data, [filled](T s) { return s == filled; });
     std::ignore      = data.consume(data.size());
     auto tags        = reader.tagReader().get();
     for (const gr::Tag& tag : tags) {
@@ -467,7 +546,7 @@ bool keyRefused(const std::expected<gr::settings::Values, gr::settings::Rejected
 
 // A source standing on its own, set up with its device down, then marked up with no handle
 // behind it, as if a start had opened a unit: every applier finds no handle and writes nothing.
-void markUp(capture::uhd::Source& src) {
+void markUp(FloatSource& src) {
     std::ignore = src.check({});
     src._deviceUp.store(true, std::memory_order_release);
 }
@@ -507,11 +586,11 @@ int main(int argc, char** argv) {
         // What a B205mini states at 2 MS/s, and the offsets a caller can ask for at 61.44.
         const std::vector<std::pair<double, double>> coverage{{49.0e6, 6001.0e6}};
 
-        expect(capture::uhd::Source::boundedLoOffsetHz(30.0e6, 61.44e6) == 30.0e6) << "an offset inside half the rate is applied as it stands";
-        expect(capture::uhd::Source::boundedLoOffsetHz(40.0e6, 61.44e6) == 30.72e6) << "and one beyond it is held at half the rate";
-        expect(capture::uhd::Source::boundedLoOffsetHz(-40.0e6, 61.44e6) == -30.72e6) << "at each end";
-        expect(capture::uhd::Source::boundedLoOffsetHz(1.0e6, 0.0) == 1.0e6) << "a rate of zero states no bound to apply";
-        expect(capture::uhd::Source::boundedLoOffsetHz(std::numeric_limits<double>::quiet_NaN(), 2.0e6) == 0.0) << "and a value that is not a number is no offset at all";
+        expect(FloatSource::boundedLoOffsetHz(30.0e6, 61.44e6) == 30.0e6) << "an offset inside half the rate is applied as it stands";
+        expect(FloatSource::boundedLoOffsetHz(40.0e6, 61.44e6) == 30.72e6) << "and one beyond it is held at half the rate";
+        expect(FloatSource::boundedLoOffsetHz(-40.0e6, 61.44e6) == -30.72e6) << "at each end";
+        expect(FloatSource::boundedLoOffsetHz(1.0e6, 0.0) == 1.0e6) << "a rate of zero states no bound to apply";
+        expect(FloatSource::boundedLoOffsetHz(std::numeric_limits<double>::quiet_NaN(), 2.0e6) == 0.0) << "and a value that is not a number is no offset at all";
 
         /*| frame: the request handed to the tuner puts the RF frontend at the center plus
                 the offset, so the coverage has to hold that frontend frequency. UHD coerces
@@ -529,7 +608,7 @@ int main(int argc, char** argv) {
 
         // Nothing was asked for while the loop had the gain path, so leaving it writes the
         // overall gain and nothing else.
-        const auto plain = capture::uhd::Source::agcReleaseWrites(35.0, {}, b2xx);
+        const auto plain = FloatSource::agcReleaseWrites(35.0, {}, b2xx);
         expect(plain.size() == 1UZ) << "one write";
         expect(plain.front().first.empty()) << "an empty element name is the overall gain";
         expect(plain.front().second == 35.0);
@@ -538,7 +617,7 @@ int main(int argc, char** argv) {
         // the element after it, so the device ends on the value the caller moved it to and
         // not on whatever gains last carried.
         const std::vector<std::pair<std::string, double>> held{{"PGA", 12.0}};
-        const auto                                        after = capture::uhd::Source::agcReleaseWrites(35.0, held, b2xx);
+        const auto                                        after = FloatSource::agcReleaseWrites(35.0, held, b2xx);
         expect(after.size() == 2UZ);
         expect(after.front().second == 35.0) << "the overall gain first";
         expect(after.back().first == std::string("PGA"));
@@ -546,7 +625,7 @@ int main(int argc, char** argv) {
 
         // Several elements keep the order they were asked in.
         const std::vector<std::pair<std::string, double>> two{{"PGA", 12.0}, {"ATT", 6.0}};
-        const auto                                        both = capture::uhd::Source::agcReleaseWrites(0.0, two, b2xx);
+        const auto                                        both = FloatSource::agcReleaseWrites(0.0, two, b2xx);
         expect(both.size() == 3UZ);
         expect(both[1].first == std::string("PGA") && both[1].second == 12.0);
         expect(both[2].first == std::string("ATT") && both[2].second == 6.0);
@@ -556,14 +635,14 @@ int main(int argc, char** argv) {
                 UHD refuses it once per element, which is the check a direct write already
                 makes. */
         const std::vector<capture::uhd::DeviceTruth::GainElement> wbx{{"PGA0", 0.0, 31.5, 0.5, 0.0}, {"ADC-digital", 0.0, 6.0, 0.5, 0.0}};
-        const auto                                             other = capture::uhd::Source::agcReleaseWrites(20.0, two, wbx);
+        const auto                                             other = FloatSource::agcReleaseWrites(20.0, two, wbx);
         expect(other.size() == 1UZ) << "the overall gain alone, the held names being another radio's";
         expect(other.front().first.empty() && other.front().second == 20.0);
-        expect(capture::uhd::Source::agcReleaseWrites(20.0, held, {}).size() == 1UZ) << "and a radio that names no element takes only the overall gain";
+        expect(FloatSource::agcReleaseWrites(20.0, held, {}).size() == 1UZ) << "and a radio that names no element takes only the overall gain";
     });
 
     cases("controls.uhd-counts-what-the-device-shed", [] {
-        using capture::uhd::Source;
+        using Source = FloatSource;
         using Spec          = ::uhd::time_spec_t;
         constexpr double hz = 8.0e6;
         const Spec       t0 = Spec(7, 0.25);
@@ -614,7 +693,7 @@ int main(int argc, char** argv) {
     });
 
     cases("controls.uhd-holds-the-tick-grid-across-a-clock-set", [] {
-        using capture::uhd::Source;
+        using Source = FloatSource;
         using Spec = ::uhd::time_spec_t;
 
         // A block that arrived where the expectation put it cost nothing; one that arrived
@@ -636,24 +715,24 @@ int main(int argc, char** argv) {
         // The latch is read from the stream's own stamps.
         constexpr std::uint64_t kNow      = 1'789'936'968'000'000'000UL;
         constexpr std::uint64_t kDeadline = kNow + 1'000'000'000UL;
-        expect(capture::uhd::Source::clockLatchState(1'789'936'969L, 1'789'936'969L, kNow, kDeadline) == capture::uhd::Source::ClockLatch::Latched) << "a block stamped at the second asked for";
-        expect(capture::uhd::Source::clockLatchState(1'789'936'970L, 1'789'936'969L, kNow, kDeadline) == capture::uhd::Source::ClockLatch::Latched) << "or past it";
-        expect(capture::uhd::Source::clockLatchState(12L, 1'789'936'969L, kNow, kDeadline) == capture::uhd::Source::ClockLatch::Pending) << "the seconds since the device came up are not that clock";
-        expect(capture::uhd::Source::clockLatchState(12L, 1'789'936'969L, kNow + 2'000'000'000UL, kDeadline) == capture::uhd::Source::ClockLatch::Abandoned) << "and an edge that never arrived is given up at the deadline";
+        expect(FloatSource::clockLatchState(1'789'936'969L, 1'789'936'969L, kNow, kDeadline) == FloatSource::ClockLatch::Latched) << "a block stamped at the second asked for";
+        expect(FloatSource::clockLatchState(1'789'936'970L, 1'789'936'969L, kNow, kDeadline) == FloatSource::ClockLatch::Latched) << "or past it";
+        expect(FloatSource::clockLatchState(12L, 1'789'936'969L, kNow, kDeadline) == FloatSource::ClockLatch::Pending) << "the seconds since the device came up are not that clock";
+        expect(FloatSource::clockLatchState(12L, 1'789'936'969L, kNow + 2'000'000'000UL, kDeadline) == FloatSource::ClockLatch::Abandoned) << "and an edge that never arrived is given up at the deadline";
 
         // The tag source: the device's own stamp, carried into the host's epoch unless the
         // caller asked for the device's.
         constexpr std::int64_t kUptimeNs = 12'000'000'000LL;
         constexpr std::int64_t kOffset   = 1'789'936'956'000'000'000LL;
-        expect(capture::uhd::Source::deviceStampNs(kUptimeNs, false, kOffset).value() == kUptimeNs + kOffset) << "a stamp taken before the clock was set still names a host time";
-        expect(capture::uhd::Source::deviceStampNs(kUptimeNs, true, kOffset).value() == kUptimeNs) << "and the device's own epoch stands where a caller asked for it";
-        expect(!capture::uhd::Source::deviceStampNs(std::nullopt, false, kOffset).has_value()) << "a block with no stamp carries no device time";
-        expect(!capture::uhd::Source::deviceStampNs(std::optional<std::int64_t>{12LL}, false, -1'000'000'000'000LL).has_value()) << "and an offset that carries a stamp before the epoch is not a time";
+        expect(FloatSource::deviceStampNs(kUptimeNs, false, kOffset).value() == kUptimeNs + kOffset) << "a stamp taken before the clock was set still names a host time";
+        expect(FloatSource::deviceStampNs(kUptimeNs, true, kOffset).value() == kUptimeNs) << "and the device's own epoch stands where a caller asked for it";
+        expect(!FloatSource::deviceStampNs(std::nullopt, false, kOffset).has_value()) << "a block with no stamp carries no device time";
+        expect(!FloatSource::deviceStampNs(std::optional<std::int64_t>{12LL}, false, -1'000'000'000'000LL).has_value()) << "and an offset that carries a stamp before the epoch is not a time";
 
         // The tag a block then carries, against the clock read at the drain.
         constexpr std::uint64_t kWallNs = 1'700'000'000'000'000'000UL;
-        expect(capture::uhd::Source::blockTagNs(capture::uhd::Source::deviceStampNs(kUptimeNs, false, kOffset), kWallNs, 16384UZ, 2.0e6) == static_cast<std::uint64_t>(kUptimeNs + kOffset)) << "the device stamp names the first sample";
-        expect(capture::uhd::Source::blockTagNs(capture::uhd::Source::deviceStampNs(std::nullopt, false, kOffset), kWallNs, 16384UZ, 2.0e6) == kWallNs - 8'192'000UL) << "and without one the drain reading less the block's own duration does";
+        expect(FloatSource::blockTagNs(FloatSource::deviceStampNs(kUptimeNs, false, kOffset), kWallNs, 16384UZ, 2.0e6) == static_cast<std::uint64_t>(kUptimeNs + kOffset)) << "the device stamp names the first sample";
+        expect(FloatSource::blockTagNs(FloatSource::deviceStampNs(std::nullopt, false, kOffset), kWallNs, 16384UZ, 2.0e6) == kWallNs - 8'192'000UL) << "and without one the drain reading less the block's own duration does";
     });
 
     cases("controls.uhd-forwards-the-frequency-the-tuner-holds", [] {
@@ -697,8 +776,8 @@ int main(int argc, char** argv) {
             const double r = 16.0e6 / static_cast<double>(n);
             b205.rates.emplace_back(r, r);
         }
-        const auto ladder = capture::uhd::Source::sampleRatesFor(b205);
-        expect(ladder == capture::uhd::Source::sampleRates("type=b200")) << "the picks stand, and the 16 MHz ceiling the device stated does not";
+        const auto ladder = FloatSource::sampleRatesFor(b205);
+        expect(ladder == FloatSource::sampleRates("type=b200")) << "the picks stand, and the 16 MHz ceiling the device stated does not";
         expect(ladder.size() == 10UZ) << "ten entries";
         expect(ladder.front() == 250e3 && ladder.back() == 61440e3) << "250 kS/s to 61.44 MS/s";
         for (const double r : ladder) {
@@ -708,7 +787,7 @@ int main(int argc, char** argv) {
         // A clock range that cannot reach the top of the list drops the entries above it.
         capture::uhd::DeviceTruth narrow = b205;
         narrow.mclkMaxHz               = 20.0e6;
-        const auto narrowLadder        = capture::uhd::Source::sampleRatesFor(narrow);
+        const auto narrowLadder        = FloatSource::sampleRatesFor(narrow);
         expect(narrowLadder.size() == 8UZ) << "the entries above 20 MS/s are dropped";
         expect(narrowLadder[6] == 16000e3 && narrowLadder.back() == 20.0e6) << "and the fastest clock is offered after the last pick under it";
 
@@ -740,8 +819,8 @@ int main(int argc, char** argv) {
                 cannot be aimed by hand, so the offer is the static picks for the kind that
                 lie on the ladder plus the ladder's own top.
         */
-        const auto offered = capture::uhd::Source::sampleRatesFor(fixed);
-        expect(offered.size() == capture::uhd::Source::sampleRates("type=usrp2").size()) << "the offer is the static picks, every one of which this clock reaches";
+        const auto offered = FloatSource::sampleRatesFor(fixed);
+        expect(offered.size() == FloatSource::sampleRates("type=usrp2").size()) << "the offer is the static picks, every one of which this clock reaches";
         expect(offered.front() == 250.0e3 && offered.back() == 25.0e6) << "250 kS/s to the link's ceiling";
         for (const double r : offered) {
             expect(std::ranges::find(fixedLadder, r) != fixedLadder.end()) << "and every entry offered is one the radio reaches";
@@ -755,7 +834,7 @@ int main(int argc, char** argv) {
         const auto narrowWire = capture::uhd::reachableRatesFor(fixed, "sc8");
         expect(narrowWire.back() == 50.0e6) << "so sc8 reaches the divisor sc16 could not carry";
         expect(std::ranges::find(narrowWire, 100.0e6) == narrowWire.end()) << "and still not the undivided clock";
-        expect(capture::uhd::Source::sampleRatesFor(fixed, "sc8").back() == 50.0e6) << "and the top of the ladder is offered whatever the picks reach";
+        expect(FloatSource::sampleRatesFor(fixed, "sc8").back() == 50.0e6) << "and the top of the ladder is offered whatever the picks reach";
 
         // A link UHD states no rate for cuts nothing.
         capture::uhd::DeviceTruth unstated = fixed;
@@ -772,7 +851,7 @@ int main(int argc, char** argv) {
 
         // A probe that described nothing falls back to the picks rather than to an empty
         // list, because a caller with no rates to offer cannot start.
-        expect(capture::uhd::Source::sampleRatesFor({}) == capture::uhd::Source::sampleRates("type=b200")) << "no truth is the static answer";
+        expect(FloatSource::sampleRatesFor({}) == FloatSource::sampleRates("type=b200")) << "no truth is the static answer";
         expect(capture::uhd::reachableRatesFor({}).empty()) << "and a radio that stated nothing reaches nothing this can name";
     });
 
@@ -796,15 +875,15 @@ int main(int argc, char** argv) {
             b205.rates.emplace_back(r, r);
         }
 
-        capture::uhd::Source src;
+        FloatSource src;
         src._openTruth = n210;
         expect(src.rateToWrite(8.0e6) == 100.0e6 / 12.0) << "8 MS/s on an N210 is decimation 12";
         expect(src.rateToWrite(30.72e6) == 25.0e6) << "and 30.72 MS/s is the top of the ladder the link allows";
-        expect(capture::uhd::Source::sampleRatesFor(n210) == std::vector<double>{250e3, 500e3, 1000e3, 2000e3, 2500e3, 5000e3, 6250e3, 10000e3, 12500e3, 25000e3}) << "an N210 is offered the static picks";
+        expect(FloatSource::sampleRatesFor(n210) == std::vector<double>{250e3, 500e3, 1000e3, 2000e3, 2500e3, 5000e3, 6250e3, 10000e3, 12500e3, 25000e3}) << "an N210 is offered the static picks";
         src._openTruth = b205;
         expect(src.rateToWrite(8.0e6) == 8.0e6) << "a B205mini reaches 8 MS/s by choosing its clock";
         expect(src.rateToWrite(30.72e6) == 30.72e6) << "and 30.72 MS/s the same way";
-        expect(capture::uhd::Source::sampleRatesFor(b205) == capture::uhd::programmableClockRates()) << "and is offered the programmable picks";
+        expect(FloatSource::sampleRatesFor(b205) == capture::uhd::programmableClockRates()) << "and is offered the programmable picks";
         for (const auto* t : {&n210, &b205}) {
             src._openTruth = *t;
             for (const double request : {8.0e6, 30.72e6}) {
@@ -832,7 +911,7 @@ int main(int argc, char** argv) {
         expect(capture::uhd::offersOneClockRate(truth)) << "one master-clock rate is a fixed clock";
         expect(capture::uhd::reachableRatesFor(truth).back() == 2.0e9) << "the ladder reaches the radio's own clock";
         expect(capture::uhd::rateToWrite(2.0e9, truth, 0.0, "sc16", Direction::Receive, "case") == 2.0e9) << "a 2 GS/s request is written as it stands";
-        expect(capture::uhd::Source::sampleRatesFor(truth).back() == 2.0e9) << "and the top of the offer is the radio's own rate";
+        expect(FloatSource::sampleRatesFor(truth).back() == 2.0e9) << "and the top of the offer is the radio's own rate";
         expect(truth.describe().find("link rate unknown, ceiling 2000 MS/s from the radio") != std::string::npos) << "the device line names the ceiling and where it comes from";
 
         /*| frame: the same radio with the node as a double, the type UHD's check reads, holding
@@ -923,17 +1002,17 @@ int main(int argc, char** argv) {
         // On USB 3 the ceiling, 125 MS/s in sc16, lies past the converter, so it cuts nothing.
         const auto usb3 = b2xxOn(500.0e6);
         expect(write(61.44e6, usb3, 0.0, "sc16") == 61.44e6) << "a programmable clock writes 61.44 MS/s as it stands";
-        expect(capture::uhd::Source::sampleRatesFor(usb3) == capture::uhd::programmableClockRates()) << "and offers every pick";
+        expect(FloatSource::sampleRatesFor(usb3) == capture::uhd::programmableClockRates()) << "and offers every pick";
 
         /*| frame: on USB 2 the ceiling is 13.312 MS/s in sc16 and 26.624 MS/s in sc8. The offer
                 stops there and ends with the ceiling itself, and a request past it is written
                 at the ceiling, as a fixed clock's request is written at the top of its
                 ladder. */
         const auto usb2 = b2xxOn(53.248e6);
-        const auto usb2Sc16 = capture::uhd::Source::sampleRatesFor(usb2, "sc16");
+        const auto usb2Sc16 = FloatSource::sampleRatesFor(usb2, "sc16");
         expect(usb2Sc16.back() == 13.312e6) << "the sc16 offer tops at UHD's ceiling";
         expect(usb2Sc16[usb2Sc16.size() - 2UZ] == 8.0e6) << "after the last pick under it";
-        const auto usb2Sc8 = capture::uhd::Source::sampleRatesFor(usb2, "sc8");
+        const auto usb2Sc8 = FloatSource::sampleRatesFor(usb2, "sc8");
         expect(usb2Sc8.back() == 26.624e6 && usb2Sc8[usb2Sc8.size() - 2UZ] == 16.0e6) << "and the sc8 offer at twice that";
         expect(write(30.72e6, usb2, 0.0, "sc16") == 13.312e6) << "30.72 MS/s is written at the sc16 ceiling";
         expect(write(30.72e6, usb2, 0.0, "sc8") == 26.624e6) << "and at the sc8 ceiling";
@@ -942,7 +1021,7 @@ int main(int argc, char** argv) {
         // A programmable clock UHD states no link for is offered its fastest clock and takes any request.
         const auto unstatedB2xx = b2xxOn(0.0);
         expect(unstatedB2xx.linkBytesPerS == 0.0) << "no node, no link rate";
-        expect(capture::uhd::Source::sampleRatesFor(unstatedB2xx).back() == 61.44e6) << "the offer reaches the fastest clock";
+        expect(FloatSource::sampleRatesFor(unstatedB2xx).back() == 61.44e6) << "the offer reaches the fastest clock";
         expect(write(61.44e6, unstatedB2xx, 0.0, "sc16") == 61.44e6) << "and 61.44 MS/s is written as it stands";
     });
 
@@ -964,7 +1043,7 @@ int main(int argc, char** argv) {
         expect(!capture::uhd::offersOneClockRate(truth)) << "two rates are a variable clock";
         expect(capture::uhd::reachableRatesFor(truth).empty()) << "which states no ladder of its own";
         expect(capture::uhd::rateToWrite(100.0e6, truth, 0.0, "sc16", Direction::Receive, "case") == 100.0e6) << "and takes a request as it stands";
-        const auto offer = capture::uhd::Source::sampleRatesFor(truth);
+        const auto offer = FloatSource::sampleRatesFor(truth);
         expect(offer.back() == 250.0e6) << "the offer reaches the fastest clock, far past the last pick";
         expect(offer[offer.size() - 2UZ] == 245.76e6 && offer[offer.size() - 3UZ] == 61.44e6) << "which follows the picks and the other stated clock";
 
@@ -1071,7 +1150,7 @@ int main(int argc, char** argv) {
 
         // Left on the stated range the radio reads as programmable, and nothing is snapped.
         expect(capture::uhd::reachableRatesFor(b205).empty()) << "a clock that can move states no ladder of its own";
-        expect(capture::uhd::Source::sampleRatesFor(b205) == capture::uhd::Source::sampleRates("type=b200")) << "so the picks are what a caller is offered";
+        expect(FloatSource::sampleRatesFor(b205) == FloatSource::sampleRates("type=b200")) << "so the picks are what a caller is offered";
 
         const auto pinned = capture::uhd::ladderTruthFor(b205, 30.72e6);
         expect(pinned.mclkMinHz == pinned.mclkMaxHz) << "a clock in force is a fixed clock";
@@ -1092,16 +1171,16 @@ int main(int argc, char** argv) {
                 No header states what a link carries, so this is the one statement about it
                 that holds whatever the link is.
         */
-        expect(capture::uhd::Source::deliveryShortfall(100'000'000UL, 10.0, 10.0e6).value() == 0.0) << "a stream that kept up is short of nothing";
-        expect(std::abs(capture::uhd::Source::deliveryShortfall(508'000'000UL, 10.0, 61.44e6).value() - 0.173) < 0.002) << "a B205mini asked for 61.44 MS/s delivers about 83 percent of it";
-        expect(capture::uhd::Source::deliveryShortfall(508'000'000UL, 10.0, 61.44e6).value() > capture::uhd::Source::kShortfallFraction) << "which is past the fraction that is worth a line";
-        expect(capture::uhd::Source::deliveryShortfall(101'000'000UL, 10.0, 10.0e6).value() < 0.0) << "a count past the rate is a negative shortfall rather than a fault";
+        expect(FloatSource::deliveryShortfall(100'000'000UL, 10.0, 10.0e6).value() == 0.0) << "a stream that kept up is short of nothing";
+        expect(std::abs(FloatSource::deliveryShortfall(508'000'000UL, 10.0, 61.44e6).value() - 0.173) < 0.002) << "a B205mini asked for 61.44 MS/s delivers about 83 percent of it";
+        expect(FloatSource::deliveryShortfall(508'000'000UL, 10.0, 61.44e6).value() > FloatSource::kShortfallFraction) << "which is past the fraction that is worth a line";
+        expect(FloatSource::deliveryShortfall(101'000'000UL, 10.0, 10.0e6).value() < 0.0) << "a count past the rate is a negative shortfall rather than a fault";
 
-        expect(!capture::uhd::Source::deliveryShortfall(0UL, 0.0, 10.0e6).has_value()) << "no window says nothing";
-        expect(!capture::uhd::Source::deliveryShortfall(0UL, 10.0, 0.0).has_value()) << "and neither does no rate";
+        expect(!FloatSource::deliveryShortfall(0UL, 0.0, 10.0e6).has_value()) << "no window says nothing";
+        expect(!FloatSource::deliveryShortfall(0UL, 10.0, 0.0).has_value()) << "and neither does no rate";
 
         // The clock is read once the stream has delivered what the rest of the window holds.
-        using Src = capture::uhd::Source;
+        using Src = FloatSource;
         expect(Src::shortfallNextCheck(0UL, 0.0, 10.0e6) == static_cast<std::uint64_t>(Src::kShortfallWindowS * 10.0e6)) << "from the start, the whole window at the rate";
         expect(Src::shortfallNextCheck(40'000'000UL, Src::kShortfallWindowS / 2.0, 10.0e6) == 40'000'000UL + static_cast<std::uint64_t>(Src::kShortfallWindowS / 2.0 * 10.0e6)) << "part way, the rest of it";
         expect(Src::shortfallNextCheck(7UL, Src::kShortfallWindowS, 10.0e6) == 7UL) << "a closed window reads the clock at the next receive";
@@ -1124,7 +1203,7 @@ int main(int argc, char** argv) {
         rich.hasAgc           = true;
         rich.hasDcOffsetCorr  = true;
         rich.hasIqBalanceCorr = true;
-        const auto richControls = capture::uhd::Source::describeControls(rich, ctx);
+        const auto richControls = FloatSource::describeControls(rich, ctx);
         expect(named(richControls, "BANDWIDTH")) << "a filter with room in it is a control";
         expect(named(richControls, "DC_CORR")) << "and so is each correction the frontend carries";
         expect(named(richControls, "IQ_CORR"));
@@ -1140,7 +1219,7 @@ int main(int argc, char** argv) {
         plain.mclkMinHz       = 100.0e6;
         plain.mclkMaxHz       = 100.0e6;
         plain.hasDcOffsetCorr = true;
-        const auto plainControls = capture::uhd::Source::describeControls(plain, ctx);
+        const auto plainControls = FloatSource::describeControls(plain, ctx);
         expect(!named(plainControls, "BANDWIDTH")) << "a filter with one width is not a control a caller can move";
         expect(named(plainControls, "DC_CORR")) << "the correction the tree carries is offered";
         expect(!named(plainControls, "IQ_CORR")) << "and the one it does not carry is not";
@@ -1173,7 +1252,7 @@ int main(int argc, char** argv) {
         t.timeSources      = {"none", "external", "mimo", "gpsdo"};
         t.timeSource       = "gpsdo";
         const capture::TruthContext ctx{.deviceParams = {}, .sampleRate = 2.0e6, .centerFreq = 100.0e6};
-        const auto                  surface = capture::uhd::Source::describeControls(t, ctx, 2.0e6);
+        const auto                  surface = FloatSource::describeControls(t, ctx, 2.0e6);
 
         /*| frame: the five settings the start alone reads that a control reaches: the rate
                 is written once the device is open, ahead of every other setting, the
@@ -1209,25 +1288,25 @@ int main(int argc, char** argv) {
         // An N210 with a GPSDO lists four clock sources; a B205mini lists two of them.
         constexpr std::size_t kSources = 4UZ;
 
-        expect(capture::uhd::Source::optionIndexFor(0.0, kSources).value() == 0UZ) << "the value is an index into the device's own list";
-        expect(capture::uhd::Source::optionIndexFor(3.0, kSources).value() == 3UZ) << "including its last entry";
-        expect(capture::uhd::Source::optionIndexFor(1.4, kSources).value() == 1UZ) << "a value between two indices names the nearer";
-        expect(capture::uhd::Source::optionIndexFor(1.6, kSources).value() == 2UZ);
+        expect(FloatSource::optionIndexFor(0.0, kSources).value() == 0UZ) << "the value is an index into the device's own list";
+        expect(FloatSource::optionIndexFor(3.0, kSources).value() == 3UZ) << "including its last entry";
+        expect(FloatSource::optionIndexFor(1.4, kSources).value() == 1UZ) << "a value between two indices names the nearer";
+        expect(FloatSource::optionIndexFor(1.6, kSources).value() == 2UZ);
 
         /*| frame: a stored index outlives the device it was stored against, so an index the
                 next radio's list does not reach names nothing rather than its first entry or
                 a position off the end of it. */
-        expect(!capture::uhd::Source::optionIndexFor(4.0, kSources).has_value()) << "an index past the list names nothing";
-        expect(!capture::uhd::Source::optionIndexFor(-1.0, kSources).has_value()) << "and neither does one below it";
-        expect(!capture::uhd::Source::optionIndexFor(std::numeric_limits<double>::quiet_NaN(), kSources).has_value()) << "nor a value that is not a number";
-        expect(!capture::uhd::Source::optionIndexFor(1.0e18, kSources).has_value()) << "nor one no index type holds";
-        expect(!capture::uhd::Source::optionIndexFor(0.0, 0UZ).has_value()) << "a radio that listed no source offers no selection";
+        expect(!FloatSource::optionIndexFor(4.0, kSources).has_value()) << "an index past the list names nothing";
+        expect(!FloatSource::optionIndexFor(-1.0, kSources).has_value()) << "and neither does one below it";
+        expect(!FloatSource::optionIndexFor(std::numeric_limits<double>::quiet_NaN(), kSources).has_value()) << "nor a value that is not a number";
+        expect(!FloatSource::optionIndexFor(1.0e18, kSources).has_value()) << "nor one no index type holds";
+        expect(!FloatSource::optionIndexFor(0.0, 0UZ).has_value()) << "a radio that listed no source offers no selection";
 
         // The reference control a host lays out starts at the source the unit runs on.
         capture::uhd::DeviceTruth onExternal;
         onExternal.clockSources = {"internal", "external", "gpsdo"};
         onExternal.clockSource  = "external";
-        const auto reference    = capture::test::descriptorOf(capture::uhd::Source::describeControls(onExternal, {}), "CLOCK_SOURCE");
+        const auto reference    = capture::test::descriptorOf(FloatSource::describeControls(onExternal, {}), "CLOCK_SOURCE");
         expect(reference.has_value() && reference->defValue == 1.0) << "the reference control defaults to the source in force";
     });
 
@@ -1270,7 +1349,7 @@ int main(int argc, char** argv) {
         };
         const capture::TruthContext ctx{.deviceParams = {}, .sampleRate = 2.0e6, .centerFreq = 100.0e6};
         const auto clockOf = [&ctx](const capture::uhd::DeviceTruth& t) -> std::optional<capture::ControlDesc> {
-            for (const auto& c : capture::uhd::Source::describeControls(t, ctx)) {
+            for (const auto& c : FloatSource::describeControls(t, ctx)) {
                 if (c.id == "MASTER_CLOCK") {
                     return inMegahertz(c);
                 }
@@ -1351,7 +1430,7 @@ int main(int argc, char** argv) {
             return t;
         };
         const auto clockOf = [&ctx](const capture::uhd::DeviceTruth& t) -> std::optional<capture::ControlDesc> {
-            for (const auto& c : capture::uhd::Source::describeControls(t, ctx)) {
+            for (const auto& c : FloatSource::describeControls(t, ctx)) {
                 if (c.id == "MASTER_CLOCK") {
                     return inMegahertz(c);
                 }
@@ -1371,7 +1450,7 @@ int main(int argc, char** argv) {
         expect(x310Clock->listValues == std::vector<double>{0.0, 184.32, 200.0}) << "the automatic entry and the X3xx clocks";
         expect(!x310Clock->anyInRange && x310Clock->min == 0.0 && x310Clock->max == 200.0) << "a list of points";
         expect(x310Clock->appliesAt == capture::AppliesAt::Start) << "applied at the next start";
-        const auto x310Hz = capture::test::descriptorOf(capture::uhd::Source::describeControls(x310, ctx), "MASTER_CLOCK");
+        const auto x310Hz = capture::test::descriptorOf(FloatSource::describeControls(x310, ctx), "MASTER_CLOCK");
         expect(x310Hz.has_value() && x310Hz->setting == "master_clock_rate" && x310Hz->unit == "Hz") << "the descriptor names master_clock_rate, in its unit";
         expect(x310Clock->label == std::string("Master clock (200 MHz in force; a pick applies at the next start)")) << "the label names the clock in force: " << x310Clock->label;
         expect(ladderOf("X310", 184.32e6) == std::vector<double>{0.0, 184.32, 200.0}) << "the same list at the other clock";
@@ -1381,7 +1460,7 @@ int main(int argc, char** argv) {
         unnamed.model   = "";
         unnamed.product = "";
         const auto rateOf = [&ctx](const capture::uhd::DeviceTruth& t) {
-            for (const auto& c : capture::uhd::Source::describeControls(t, ctx)) {
+            for (const auto& c : FloatSource::describeControls(t, ctx)) {
                 if (c.id == "SAMPLE_RATE") {
                     return c;
                 }
@@ -1687,7 +1766,7 @@ int main(int argc, char** argv) {
                 device is asked for.
         */
         expect(fatal(capture::uhd::test::uhdRefusesAddress())) << "UHD's parser refuses the address, so no device is asked for";
-        capture::uhd::Source src{};
+        FloatSource src{};
         src.settings.device_parameter = capture::uhd::test::kUnparsedAddress;
         src._edgeWaits.store(3U);
         src._edgeWaitNs.store(1'500'000'000U);
@@ -1822,7 +1901,7 @@ int main(int argc, char** argv) {
         expect(both.kwargs == "recv_frame_size=8176,num_recv_frames=16" && asked == 0) << "an address that sizes both asks for no unit";
 
         // The settings reach the address as keys before the rule reads it.
-        capture::uhd::Source source{};
+        FloatSource source{};
         source.settings.device_parameter = "serial=30D3AB9";
         source.settings.num_recv_frames  = 48.0;
         const auto set = withB2xxRecvTransport(source.openAddress().to_string(), 2e6, "sc16", 1UZ, finds(b205));
@@ -1962,7 +2041,7 @@ int main(int argc, char** argv) {
     });
 
     cases("controls.uhd-a-drain-ends-by-duration-at-any-rate", [] {
-        using Source = capture::uhd::Source;
+        using Source = FloatSource;
         /*| frame: a stopped stream holding held samples, received 16384 at a time, and a clock
                 that moves by the time each receive's samples take at the rate. A stream
                 that keeps delivering never empties. No device is opened. */
@@ -2041,7 +2120,7 @@ int main(int argc, char** argv) {
         using capture::uhd::Direction;
         const capture::TruthContext ctx{.deviceParams = {}, .sampleRate = 2.0e6, .centerFreq = 100.0e6};
         const auto clockOf = [&ctx](const capture::uhd::DeviceTruth& t) -> std::optional<capture::ControlDesc> {
-            for (const auto& c : capture::uhd::Source::describeControls(t, ctx)) {
+            for (const auto& c : FloatSource::describeControls(t, ctx)) {
                 if (c.id == "MASTER_CLOCK") {
                     return inMegahertz(c);
                 }
@@ -2099,27 +2178,27 @@ int main(int argc, char** argv) {
 
     cases("controls.uhd-device-time-from-the-pps", [] {
         // Which sources carry an edge a whole second can be latched on.
-        expect(capture::uhd::Source::timeSourceHasPps("external"));
-        expect(capture::uhd::Source::timeSourceHasPps("_external_")) << "UHD's own spelling of a reference it drives";
-        expect(capture::uhd::Source::timeSourceHasPps("gpsdo")) << "the oscillator's own pulse";
-        expect(capture::uhd::Source::timeSourceHasPps("mimo")) << "and the radio upstream's";
-        expect(!capture::uhd::Source::timeSourceHasPps("internal")) << "a free-running clock has no edge to wait for";
-        expect(!capture::uhd::Source::timeSourceHasPps("none"));
+        expect(FloatSource::timeSourceHasPps("external"));
+        expect(FloatSource::timeSourceHasPps("_external_")) << "UHD's own spelling of a reference it drives";
+        expect(FloatSource::timeSourceHasPps("gpsdo")) << "the oscillator's own pulse";
+        expect(FloatSource::timeSourceHasPps("mimo")) << "and the radio upstream's";
+        expect(!FloatSource::timeSourceHasPps("internal")) << "a free-running clock has no edge to wait for";
+        expect(!FloatSource::timeSourceHasPps("none"));
 
         constexpr std::uint64_t kHostNs = 1'789'936'968'500'000'000UL; // half a second past 1789936968
 
         // With a fix, the second after the one the oscillator reported, so the device clock
         // reads UTC rather than the host's idea of it.
-        expect(capture::uhd::Source::ppsWholeSecond(true, 1'789'936'968L, kHostNs) == 1'789'936'969L) << "the GPS second plus one is latched on the next edge";
+        expect(FloatSource::ppsWholeSecond(true, 1'789'936'968L, kHostNs) == 1'789'936'969L) << "the GPS second plus one is latched on the next edge";
 
         // Without a fix the host is all there is, and the same edge takes its next second.
-        expect(capture::uhd::Source::ppsWholeSecond(false, 1'789'936'968L, kHostNs) == 1'789'936'969L) << "an unlocked oscillator falls back to the host clock";
-        expect(capture::uhd::Source::ppsWholeSecond(true, 0L, kHostNs) == 1'789'936'969L) << "and so does a GPS time of zero";
-        expect(capture::uhd::Source::ppsWholeSecond(true, -1L, kHostNs) == 1'789'936'969L);
+        expect(FloatSource::ppsWholeSecond(false, 1'789'936'968L, kHostNs) == 1'789'936'969L) << "an unlocked oscillator falls back to the host clock";
+        expect(FloatSource::ppsWholeSecond(true, 0L, kHostNs) == 1'789'936'969L) << "and so does a GPS time of zero";
+        expect(FloatSource::ppsWholeSecond(true, -1L, kHostNs) == 1'789'936'969L);
 
         // A GPS second far from the host's is still the one that is latched, because the
         // oscillator is the disciplined clock and the host is not.
-        expect(capture::uhd::Source::ppsWholeSecond(true, 1'000'000'000L, kHostNs) == 1'000'000'001L) << "the oscillator wins where it has a fix";
+        expect(FloatSource::ppsWholeSecond(true, 1'000'000'000L, kHostNs) == 1'000'000'001L) << "the oscillator wins where it has a fix";
     });
 
     cases("controls.uhd-reads-a-disciplined-second", [] {
@@ -2128,18 +2207,18 @@ int main(int argc, char** argv) {
                 negative or throws, and the block falls back to the host clock while the
                 oscillator holds a disciplined second.
         */
-        expect(capture::uhd::Source::wholeSecondsFrom("1789942087").value() == 1'789'942'087L) << "the second the oscillator reports today";
-        expect(capture::uhd::Source::wholeSecondsFrom("2147483648").value() == 2'147'483'648L) << "one past the width of a 32-bit second, which 2038 reaches";
-        expect(capture::uhd::Source::wholeSecondsFrom("4102444800").value() == 4'102'444'800L) << "and one in 2100";
-        expect(capture::uhd::Source::wholeSecondsFrom(" 1789942087").value() == 1'789'942'087L) << "space around the value is not part of it";
-        expect(capture::uhd::Source::wholeSecondsFrom("1789942087 s").value() == 1'789'942'087L) << "and neither is a unit after it";
+        expect(FloatSource::wholeSecondsFrom("1789942087").value() == 1'789'942'087L) << "the second the oscillator reports today";
+        expect(FloatSource::wholeSecondsFrom("2147483648").value() == 2'147'483'648L) << "one past the width of a 32-bit second, which 2038 reaches";
+        expect(FloatSource::wholeSecondsFrom("4102444800").value() == 4'102'444'800L) << "and one in 2100";
+        expect(FloatSource::wholeSecondsFrom(" 1789942087").value() == 1'789'942'087L) << "space around the value is not part of it";
+        expect(FloatSource::wholeSecondsFrom("1789942087 s").value() == 1'789'942'087L) << "and neither is a unit after it";
 
-        expect(!capture::uhd::Source::wholeSecondsFrom("").has_value()) << "an empty reading is no second";
-        expect(!capture::uhd::Source::wholeSecondsFrom("unlocked").has_value()) << "and neither is a word";
+        expect(!FloatSource::wholeSecondsFrom("").has_value()) << "an empty reading is no second";
+        expect(!FloatSource::wholeSecondsFrom("unlocked").has_value()) << "and neither is a word";
 
         // The whole second latched on the next edge is taken from that reading.
         constexpr std::uint64_t kHostNs = 1'789'936'968'500'000'000UL;
-        expect(capture::uhd::Source::ppsWholeSecond(true, capture::uhd::Source::wholeSecondsFrom("2147483648").value(), kHostNs) == 2'147'483'649L) << "the oscillator's own second, whatever its width";
+        expect(FloatSource::ppsWholeSecond(true, FloatSource::wholeSecondsFrom("2147483648").value(), kHostNs) == 2'147'483'649L) << "the oscillator's own second, whatever its width";
     });
 
     cases("controls.uhd-device-listing-names-one-unit-each", [] {
@@ -2147,10 +2226,10 @@ int main(int argc, char** argv) {
                 separator parses back as something else: the reader finds a key where the
                 value continues, and the selector then names another radio or none.
         */
-        expect(capture::uhd::Source::deviceStringSafe("30D3AB9")) << "an ordinary serial";
-        expect(capture::uhd::Source::deviceStringSafe("192.168.10.3")) << "and an address";
-        expect(!capture::uhd::Source::deviceStringSafe("A,B")) << "a serial carrying the separator between two pairs is not spellable";
-        expect(!capture::uhd::Source::deviceStringSafe("A=B")) << "and neither is one carrying the separator inside a pair";
+        expect(FloatSource::deviceStringSafe("30D3AB9")) << "an ordinary serial";
+        expect(FloatSource::deviceStringSafe("192.168.10.3")) << "and an address";
+        expect(!FloatSource::deviceStringSafe("A,B")) << "a serial carrying the separator between two pairs is not spellable";
+        expect(!FloatSource::deviceStringSafe("A=B")) << "and neither is one carrying the separator inside a pair";
 
         // A reader of the string makes this of such a value, which is why it is not offered.
         expect(capture::kwargsValue("driver=uhd,serial=A,B,type=b200", "type") == std::string("b200")) << "the reader takes the pairs it can";
@@ -2307,25 +2386,25 @@ int main(int argc, char** argv) {
 
         // With no device timestamp the wall clock is read at the drain and the block's own
         // duration comes off it: 16384 samples at 2 MS/s is 8.192 ms.
-        const std::uint64_t host = capture::uhd::Source::blockTagNs(std::nullopt, kWallNs, 16384UZ, kRate);
+        const std::uint64_t host = FloatSource::blockTagNs(std::nullopt, kWallNs, 16384UZ, kRate);
         expect(host == kWallNs - 8'192'000UL) << "the block's duration comes off the reading";
 
         // A device timestamp names the first sample outright, so nothing comes off it.
-        expect(capture::uhd::Source::blockTagNs(std::optional<std::int64_t>{1'789'903'354'000'835'419L}, kWallNs, 16384UZ, kRate) == 1'789'903'354'000'835'419UL) << "the device's own timestamp stands";
+        expect(FloatSource::blockTagNs(std::optional<std::int64_t>{1'789'903'354'000'835'419L}, kWallNs, 16384UZ, kRate) == 1'789'903'354'000'835'419UL) << "the device's own timestamp stands";
 
         // Two blocks a known distance apart in the stream are that distance apart in time.
-        const std::uint64_t first  = capture::uhd::Source::blockTagNs(std::optional<std::int64_t>{1'000'000'000'000L}, kWallNs, 16384UZ, kRate);
-        const std::uint64_t second = capture::uhd::Source::blockTagNs(std::optional<std::int64_t>{1'000'000'000'000L + 8'192'000L}, kWallNs, 16384UZ, kRate);
+        const std::uint64_t first  = FloatSource::blockTagNs(std::optional<std::int64_t>{1'000'000'000'000L}, kWallNs, 16384UZ, kRate);
+        const std::uint64_t second = FloatSource::blockTagNs(std::optional<std::int64_t>{1'000'000'000'000L + 8'192'000L}, kWallNs, 16384UZ, kRate);
         expect(second - first == 8'192'000UL) << "16384 samples at 2 MS/s is 8.192 ms of device time";
 
         // A device whose clock was never set answers zero or below, and there the wall
         // clock is the only honest reading.
-        expect(capture::uhd::Source::blockTagNs(std::optional<std::int64_t>{0L}, kWallNs, 16384UZ, kRate) == host) << "an unset device clock falls back";
-        expect(capture::uhd::Source::blockTagNs(std::optional<std::int64_t>{-1L}, kWallNs, 16384UZ, kRate) == host) << "and so does one before its epoch";
+        expect(FloatSource::blockTagNs(std::optional<std::int64_t>{0L}, kWallNs, 16384UZ, kRate) == host) << "an unset device clock falls back";
+        expect(FloatSource::blockTagNs(std::optional<std::int64_t>{-1L}, kWallNs, 16384UZ, kRate) == host) << "and so does one before its epoch";
     });
 
     cases("controls.uhd-a-gap-marker-names-its-cause", [] {
-        using capture::uhd::Source;
+        using Source = FloatSource;
         // Two counted things make a hole in this stream and a reader has to tell them apart: a
         // buffer the radio ran over and a packet the link lost. The marker carries the name of
         // the one that made it.
@@ -2334,7 +2413,7 @@ int main(int argc, char** argv) {
         expect(std::string_view(Source::gapCauseName(99)) == std::string_view("overflow")) << "a value naming neither reads as the radio's own overrun";
     });
     cases("controls.uhd-a-retune-tag-lands-on-the-first-sample-it-reached", [] {
-        using capture::uhd::Source;
+        using Source = FloatSource;
         using Spec           = ::uhd::time_spec_t;
         constexpr double hz  = 2.0e6;
         const Spec       t0  = Spec(10, 0.5);
@@ -2349,7 +2428,7 @@ int main(int argc, char** argv) {
     });
 
     cases("controls.uhd-an-overflow-during-a-retune-is-named-for-it", [] {
-        using capture::uhd::Source;
+        using Source = FloatSource;
         expect(Source::overflowCause(false, true) == Source::kGapRetune) << "an overflow while a tune is open is named for the tune";
         expect(std::string_view(Source::gapCauseName(Source::kGapRetune)) == std::string_view("retune")) << "under the word retune";
         expect(Source::overflowCause(false, false) == Source::kGapBufferOverrun) << "without one it is the radio's own overrun";
@@ -2357,7 +2436,7 @@ int main(int argc, char** argv) {
     });
 
     cases("controls.uhd-a-shed-no-counter-explains-is-marked", [] {
-        using capture::uhd::Source;
+        using Source = FloatSource;
         expect(Source::gapMarkerFor(false, Source::kGapBufferOverrun, 1068UL, false) == std::optional<int>(Source::kGapMissingSamples)) << "a shed no counter recorded is marked";
         expect(std::string_view(Source::gapCauseName(Source::kGapMissingSamples)) == std::string_view("missing samples")) << "under the words missing samples";
         expect(Source::gapMarkerFor(false, Source::kGapBufferOverrun, 1068UL, true) == std::optional<int>(Source::kGapRetune)) << "and under retune where a tune is open";
@@ -2367,7 +2446,7 @@ int main(int argc, char** argv) {
     });
 
     cases("controls.uhd-a-gap-marker-counts-what-the-stamps-measure", [] {
-        using capture::uhd::Source;
+        using Source = FloatSource;
         using Spec           = ::uhd::time_spec_t;
         constexpr double hz  = 2.0e6;
         const Spec       end = Spec(10, 0.5);
@@ -2427,7 +2506,7 @@ int main(int argc, char** argv) {
     });
 
     cases("controls.uhd-a-receive-asks-for-whole-frames", [] {
-        using capture::uhd::Source;
+        using Source = FloatSource;
         constexpr std::size_t kB205 = 2040UZ; // the frames a B205mini and an N210 carry
         constexpr std::size_t kN210 = 363UZ;
         constexpr std::size_t kWide = 1UZ << 22; // an edge far longer than any window here
@@ -2481,6 +2560,67 @@ int main(int argc, char** argv) {
                 }
             }
         }
+    });
+
+    cases("controls.uhd-a-reader-of-the-whole-edge-gets-it", [] {
+        /*| frame: a reader on its own thread takes the whole edge at a time, as a transform of that
+                length does. Whole frames of 4086 samples leave 160 of the default edge empty, and an
+                edge of 1024 holds none.
+        */
+        for (const std::size_t edge : {65'536UZ, 1'024UZ}) {
+            RunningSource<CF32>                   src{};
+            gr::PortIn<std::complex<float>> reader;
+            const auto                      stream = std::make_shared<NumberedStream>(8.0e6);
+            openEdge(src, reader, edge, stream);
+            const std::size_t wanted  = 4UZ * edge;
+            std::size_t       taken   = 0UZ;
+            bool              inOrder = true;
+            {
+                const std::jthread host([&] {
+                    const auto giveUp = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+                    while (taken < wanted && std::chrono::steady_clock::now() < giveUp) {
+                        if (reader.streamReader().available() < edge) {
+                            std::this_thread::sleep_for(std::chrono::microseconds(100));
+                            continue;
+                        }
+                        {
+                            auto data = reader.streamReader().get(edge);
+                            for (const std::complex<float>& s : data) {
+                                inOrder = inOrder && s.real() == static_cast<float>(taken++);
+                            }
+                            std::ignore = data.consume(edge);
+                        }
+                        src.progress->incrementAndGet();
+                        src.progress->notify_all();
+                    }
+                    src._consumer.requestStop();
+                });
+                src.consumerLoop();
+            }
+            src.markState(gr::lifecycle::State::STOPPED);
+            src._stream.reset();
+            expect(taken == wanted) << "a reader of" << edge << "samples on an edge of as many took" << taken;
+            expect(inOrder) << "each sample once and in order";
+        }
+    });
+
+    cases("controls.uhd-a-reader-that-keeps-up-gets-whole-frames", [] {
+        // The reader takes everything ahead of each receive, on the default edge.
+        RunningSource<CF32>                   src{};
+        gr::PortIn<std::complex<float>> reader;
+        const auto                      stream = std::make_shared<NumberedStream>(8.0e6);
+        openEdge(src, reader, 65'536UZ, stream);
+        stream->ahead = [&] {
+            auto data   = reader.streamReader().get(reader.streamReader().available());
+            std::ignore = data.consume(data.size());
+            if (stream->sizes.size() == 20UZ) {
+                src._consumer.requestStop();
+            }
+        };
+        src.consumerLoop();
+        src.markState(gr::lifecycle::State::STOPPED);
+        src._stream.reset();
+        expect(std::ranges::all_of(stream->sizes, [](std::size_t n) { return n == 16'344UZ; })) << "every receive is four frames, a quarter of the edge";
     });
 
     cases("controls.uhd-a-sensor-sweep-merges-into-the-held-set", [] {
@@ -2575,7 +2715,7 @@ int main(int argc, char** argv) {
     cases("controls.uhd-the-overall-gain-writes-through-its-setting", [] {
         // A source whose device is up with no handle behind it: the hook bounds what it is
         // given by the range the open read and writes no device.
-        capture::uhd::Source source{};
+        FloatSource source{};
         source._openTruth.gainMinDb = 0.0;
         source._openTruth.gainMaxDb = 76.0;
         source._openTruth.gains.push_back({"PGA", 0.0, 76.0, 1.0, 10.0});
@@ -2590,9 +2730,9 @@ int main(int argc, char** argv) {
 
     cases("controls.uhd-an-element-gain-is-written-through-its-setting", [] {
         // As for the overall gain, with the unit's element named by the open the check reads.
-        capture::uhd::Source source{};
+        FloatSource source{};
         source._openTruth.gains.push_back({"PGA", 0.0, 76.0, 1.0, 10.0});
-        const auto pga = capture::test::descriptorOf(capture::uhd::Source::describeControls(source._openTruth, {}), "PGA");
+        const auto pga = capture::test::descriptorOf(FloatSource::describeControls(source._openTruth, {}), "PGA");
         expect(pga.has_value() && pga->setting == "gain_elements" && pga->element == "PGA") << "the element's descriptor names its setting and its key";
         markUp(source);
         source._probed = {.probed = true, .truth = source._openTruth, .coverage = {}, .rateHz = 0.0};
@@ -2612,7 +2752,7 @@ int main(int argc, char** argv) {
         TruthStandIn              device;
         capture::uhd::DeviceTruth read;
         capture::uhd::readTruthInto(device, read, capture::uhd::Direction::Receive);
-        const auto surface = capture::uhd::Source::describeControls(read, ctx);
+        const auto surface = FloatSource::describeControls(read, ctx);
         const auto stated  = antenna(surface);
         expect(stated != surface.end()) << "the receive surface states the connector";
         expect(stated != surface.end() && stated->kind == 3 && !stated->isGain) << "as an enum";
@@ -2622,29 +2762,29 @@ int main(int argc, char** argv) {
 
         capture::uhd::DeviceTruth onRx2 = read;
         onRx2.antenna                   = "RX2";
-        const auto second               = capture::uhd::Source::describeControls(onRx2, ctx);
+        const auto second               = FloatSource::describeControls(onRx2, ctx);
         expect(antenna(second) != second.end() && antenna(second)->defValue == 1.0) << "a unit on RX2 defaults to RX2";
 
         capture::uhd::DeviceTruth one = read;
         one.antennas                  = {"RX2"};
         one.antenna                   = "RX2";
-        const auto single             = capture::uhd::Source::describeControls(one, ctx);
+        const auto single             = FloatSource::describeControls(one, ctx);
         expect(antenna(single) == single.end()) << "a single connector states no control, as on the sink";
 
         TruthStandIn silent;
         silent.refuse = {"antennas"};
         capture::uhd::DeviceTruth none;
         capture::uhd::readTruthInto(silent, none, capture::uhd::Direction::Receive);
-        const auto bare = capture::uhd::Source::describeControls(none, ctx);
+        const auto bare = FloatSource::describeControls(none, ctx);
         expect(none.antennas.empty() && antenna(bare) == bare.end()) << "a unit stating no connector states no control";
     });
 
     cases("controls.uhd-the-antenna-writes-through-its-setting", [] {
         // A source whose device is up with no handle behind it, as for the overall gain.
-        capture::uhd::Source source{};
+        FloatSource source{};
         source._openTruth.antennas = {"TX/RX", "RX2"};
         source._openTruth.antenna  = "TX/RX";
-        const auto antenna         = capture::test::descriptorOf(capture::uhd::Source::describeControls(source._openTruth, {}), "ANTENNA");
+        const auto antenna         = capture::test::descriptorOf(FloatSource::describeControls(source._openTruth, {}), "ANTENNA");
         expect(antenna.has_value() && antenna->setting == "input" && antenna->choices == std::vector<std::string>{"TX/RX", "RX2"}) << "the connector control names its setting and the words it takes";
         markUp(source);
         source._probed = {.probed = true, .truth = source._openTruth, .coverage = {}, .rateHz = 0.0};
@@ -2659,11 +2799,11 @@ int main(int argc, char** argv) {
         // it lays out.
         constexpr double            kRate = 2.0e6;
         const capture::TruthContext ctx{.deviceParams = {}, .sampleRate = kRate, .centerFreq = 0.0};
-        const auto                  offset = capture::test::descriptorOf(capture::uhd::Source::describeControls(capture::uhd::DeviceTruth{}, ctx), "LO_OFFSET");
+        const auto                  offset = capture::test::descriptorOf(FloatSource::describeControls(capture::uhd::DeviceTruth{}, ctx), "LO_OFFSET");
         expect(fatal(offset.has_value()));
         expect(offset->setting == "lo_offset" && offset->unit == "Hz") << "the descriptor names lo_offset, in hertz";
         expect(offset->min == -kRate / 2.0 && offset->max == kRate / 2.0) << "bounded by half the rate either side";
-        capture::uhd::Source source{};
+        FloatSource source{};
         markUp(source);
         expect(fatal(source.set(gr::property_map{{"lo_offset", std::vector<double>{kRate / 4.0}}}).has_value())) << "a host sets the offset";
         expect(source._tuneRequests.load() == 1U) << "and posts a retune of the center to the control thread";
@@ -2680,10 +2820,10 @@ int main(int argc, char** argv) {
         const std::vector<std::pair<double, double>> coverage{{49.0e6, 6001.0e6}};
         const double                                 top = coverage.front().second;
 
-        capture::uhd::Source refused{};
+        FloatSource refused{};
         refused._freqRanges   = coverage;
         refused._rateActualHz = kRate;
-        capture::uhd::Source::Settings asked;
+        FloatSource::Settings asked;
         asked.frequency           = std::vector<double>{top - kRate / 8.0};
         asked.lo_offset           = std::vector<double>{kRate / 4.0};
         const std::string refusal = capture::uhd::test::withPlaceholderHandle(refused, [&refused, &asked] {
@@ -2693,7 +2833,7 @@ int main(int argc, char** argv) {
         expect(!refusal.empty()) << "a center whose offset leaves the coverage fails the start";
         expect(refused._requestedFreqHz == 0.0) << "and is no request a later move retunes from";
 
-        capture::uhd::Source held{};
+        FloatSource held{};
         held._freqRanges        = coverage;
         held._rateActualHz      = kRate;
         held._freqWrittenHz     = 2440.0e6;
@@ -2717,7 +2857,7 @@ int main(int argc, char** argv) {
         const double                                 heldHz = 2440.0e6;
         const double                                 refusedHz = coverage.front().second - kRate / 8.0;
 
-        capture::uhd::Source src{};
+        FloatSource src{};
         src._deviceUp.store(true);
         src._freqRanges        = coverage;
         src._rateActualHz      = kRate;
@@ -2731,7 +2871,7 @@ int main(int argc, char** argv) {
 
         {
             std::lock_guard lock(src._ctrlMutex);
-            expect(src.tuneWithOffsetLocked(std::vector<double>{heldHz}, 0.0, std::vector<double>{0.0}) == capture::uhd::Source::TuneOutcome::Held) << "a tune of the held center with no offset needs no write";
+            expect(src.tuneWithOffsetLocked(std::vector<double>{heldHz}, 0.0, std::vector<double>{0.0}) == FloatSource::TuneOutcome::Held) << "a tune of the held center with no offset needs no write";
         }
         expect(src._freqWrittenHz == std::optional<double>{heldHz}) << "and the tuner stays on it";
         src._deviceUp.store(false);
@@ -2746,7 +2886,7 @@ int main(int argc, char** argv) {
         constexpr double                             kTune = 100.0e6;
         const std::vector<std::pair<double, double>> coverage{{49.0e6, 6001.0e6}};
 
-        capture::uhd::Source src{};
+        FloatSource src{};
         expect(fatal(src.set(gr::property_map{{"frequency", std::vector<double>{kTune}}}).has_value()));
         markUp(src);
         src._freqRanges        = coverage;
@@ -2771,7 +2911,7 @@ int main(int argc, char** argv) {
                 of a stand-in unit in its probed domain, as a start leaves it, then after the
                 stop gives the unit up, and after a read of another unit. No device is opened.
         */
-        using capture::uhd::Source;
+        using Source = FloatSource;
         Source src{};
         expect(fatal(src.check({}).has_value())) << "the setup";
         const std::string unread = capture::test::descriptionOf(src);
@@ -2826,7 +2966,7 @@ int main(int argc, char** argv) {
                 the unit as a start keeps it, at 4 MS/s and then at 2 MS/s. The start's writes
                 run with a placeholder handle on a center that fails before any device call.
         */
-        using capture::uhd::Source;
+        using Source = FloatSource;
         capture::uhd::test::B205miniUnit unit;
         Source                           src{};
         expect(fatal(src.check({}).has_value()));
@@ -2872,7 +3012,7 @@ int main(int argc, char** argv) {
         /*| frame: a B210 with both corrections, read by a source set for two channels before the
                 read, beside an X310 with two channels, whose chains each hold their own.
         */
-        using capture::uhd::Source;
+        using Source = FloatSource;
         const auto groupsHold = [](const capture::description::Document& doc, std::string_view key) {
             return std::ranges::count_if(doc.channel, [key](const capture::description::Channel& c) { return std::ranges::any_of(c.settings, [key](const auto& s) { return s.key == key; }); });
         };
@@ -2930,7 +3070,7 @@ int main(int argc, char** argv) {
         /*| frame: a source set to 40 MHz before any read, then read as a B210 whose coverage UHD
                 states as 49 MHz to 6001 MHz.
         */
-        using capture::uhd::Source;
+        using Source = FloatSource;
         const std::vector<std::pair<double, double>> stated{{49.0e6, 6001.0e6}};
         Source                                       src{};
         expect(fatal(src.set(gr::property_map{{"frequency", std::vector<double>{40.0e6}}}).has_value())) << "a closed source takes 40 MHz";
@@ -2958,7 +3098,7 @@ int main(int argc, char** argv) {
         /*| frame: a B210 read by a source set for two channels before the read, beside an X310,
                 whose chains each tune on their own.
         */
-        using capture::uhd::Source;
+        using Source = FloatSource;
         const auto place = [](const capture::description::Document& doc, std::string_view key) {
             const bool whole  = std::ranges::any_of(doc.whole, [key](const capture::description::Setting& s) { return s.key == key && s.shared; });
             const auto groups = std::ranges::count_if(doc.channel, [key](const capture::description::Channel& c) { return std::ranges::any_of(c.settings, [key](const auto& s) { return s.key == key; }); });
@@ -2997,7 +3137,7 @@ int main(int argc, char** argv) {
     });
 
     cases("controls.uhd-an-unread-source-states-no-figure-of-the-unit", [] {
-        using capture::uhd::Source;
+        using Source = FloatSource;
         Source                                src{};
         const capture::description::Document doc     = src.radioDescription();
         const auto                            noBound = [](const capture::description::Setting* s) { return s != nullptr && s->takes.kind == capture::description::Domain::Kind::text && s->takes.entryKeys.empty(); };
@@ -3018,7 +3158,7 @@ int main(int argc, char** argv) {
 
     cases("controls.uhd-a-subdev-batch-is-not-held-to-the-old-channel-count", [] {
         /*| frame: an X310 last read under a subdevice spec of one channel. */
-        using capture::uhd::Source;
+        using Source = FloatSource;
         capture::uhd::DeviceTruth x310 = b210Truth();
         x310.model                     = "X310";
         Source src{};
@@ -3035,7 +3175,7 @@ int main(int argc, char** argv) {
     });
 
     cases("controls.uhd-a-value-inside-its-widest-domain-is-taken-or-refused", [] {
-        using capture::uhd::Source;
+        using Source = FloatSource;
         capture::test::InsideTally tally;
         Source                     unread{};
         expect(fatal(unread.check({}).has_value()));
@@ -3082,7 +3222,7 @@ int main(int argc, char** argv) {
         capture::uhd::DeviceTruth   t;
         const capture::TruthContext ctx{.deviceParams = {}, .sampleRate = kRate, .centerFreq = 0.0};
         const auto defaultAt = [&t, &ctx](double offsetHz) {
-            for (const auto& c : capture::uhd::Source::describeControls(t, ctx, 0.0, std::nullopt, {}, 1UZ, offsetHz)) {
+            for (const auto& c : FloatSource::describeControls(t, ctx, 0.0, std::nullopt, {}, 1UZ, offsetHz)) {
                 if (c.id == "LO_OFFSET") {
                     return std::optional<double>{c.defValue};
                 }
@@ -3094,7 +3234,7 @@ int main(int argc, char** argv) {
         expect(defaultAt(-kRate) == std::optional<double>{-kRate / 2.0}) << "inside the descriptor's own bound";
 
         // A running block publishes the offset a tune took.
-        capture::uhd::Source source{};
+        FloatSource source{};
         source._rateActualHz = kRate;
         source._loOffsetHz   = std::vector<double>{kRate / 4.0};
         source.publishSurfaceLocked();
@@ -3125,14 +3265,14 @@ int main(int argc, char** argv) {
         // The source tests its tunes against the frontend coverage its record states. Its
         // marks say the tuner took that center and that offset, which UHD reports for a
         // frontend it held at its end.
-        capture::uhd::Source src{};
+        FloatSource src{};
         src._freqRanges               = overall;
         src._openTruth.frontendRanges = frontend;
         src._rateActualHz             = 2.0 * kOffset;
         src._freqWrittenHz            = center;
         src._loOffsetWrittenHz        = std::vector<double>{kOffset};
         std::lock_guard lock(src._ctrlMutex);
-        expect(src.tuneWithOffsetLocked(std::vector<double>{center}, 0.0, std::vector<double>{kOffset}) == capture::uhd::Source::TuneOutcome::Refused) << "the source refuses the offset";
+        expect(src.tuneWithOffsetLocked(std::vector<double>{center}, 0.0, std::vector<double>{kOffset}) == FloatSource::TuneOutcome::Refused) << "the source refuses the offset";
         expect(src._loOffsetHz.empty()) << "and keeps the offset in force";
     });
 
@@ -3165,7 +3305,7 @@ int main(int argc, char** argv) {
         // where UHD clips a request below 49 MHz to 49 MHz.
         const std::vector<std::pair<double, double>> atOpen{{42.0e6, 6008.0e6}};
         const std::vector<std::pair<double, double>> inForce{{49.0e6, 6001.0e6}};
-        capture::uhd::Source source{};
+        FloatSource source{};
         source._openTruth.freqRanges = atOpen;
         source._freqRanges           = inForce;
         expect(source.deviceTruth().freqRanges == inForce) << "the source states the coverage a tune is tested against";
@@ -3216,7 +3356,7 @@ int main(int argc, char** argv) {
                 a thread of the case's own, which stands for the consumer thread, and the case
                 waits at most a second for it. No device is opened.
         */
-        using capture::uhd::Source;
+        using Source = FloatSource;
         Source src{};
         src._control.start("uhdctl", "case");
         markUp(src);
@@ -3260,7 +3400,7 @@ int main(int argc, char** argv) {
     cases("controls.uhd-states-its-rate-and-frequency-from-the-truth", [] {
         using capture::uhd::DeviceTruth;
         using capture::uhd::Sink;
-        using capture::uhd::Source;
+        using Source = FloatSource;
         const capture::TruthContext ctx{.deviceParams = {}, .sampleRate = 2.0e6, .centerFreq = 915.0e6};
 
         // A programmable clock over one continuous span on a USB 3 link, as a B2xx states it.
@@ -3310,7 +3450,7 @@ int main(int argc, char** argv) {
 
     cases("controls.uhd-states-its-filter-and-its-gain-mode", [] {
         using capture::uhd::DeviceTruth;
-        using capture::uhd::Source;
+        using Source = FloatSource;
         capture::TruthContext ctx{.deviceParams = {}, .sampleRate = 2.0e6, .centerFreq = 100.0e6};
 
         // A frontend whose property tree carries the loop's enable, as a B2xx's does.
@@ -3344,7 +3484,7 @@ int main(int argc, char** argv) {
 
     cases("controls.uhd-states-its-readings-as-status", [] {
         // A source with no device: each reading goes out by publish() and reads back by get().
-        capture::uhd::Source src{};
+        FloatSource src{};
         std::ignore = src.check({});
         src._bwCurHz = 40.0e6;
         src._overflows.store(3U);
@@ -3397,7 +3537,7 @@ int main(int argc, char** argv) {
     cases("controls.uhd-a-start-clears-the-readings-of-the-stream-before", [] {
         // A source that ran two channels on a unit with rssi and a fan, then the publish a
         // start makes on one channel, ahead of the first sweep.
-        capture::uhd::Source src{};
+        FloatSource src{};
         std::ignore   = src.check({}); // the setup, which a Status value waits for
         src._channels = {0UZ, 1UZ};
         src._rssiStated.store(true); // as a start leaves both on a frontend that lists rssi and its lock
@@ -3430,7 +3570,7 @@ int main(int argc, char** argv) {
                 does not wait writes stopped within them.
         */
         using namespace std::chrono;
-        capture::uhd::Source src{};
+        FloatSource src{};
         std::ignore = src.check({}); // the setup, which a Status value waits for
         std::ignore = src.changeStateTo(gr::lifecycle::State::INITIALISED);
         src.streamStateIs(capture::stream_state::kStarting);
@@ -3459,7 +3599,7 @@ int main(int argc, char** argv) {
                 the key of each publish across the first stop; overflows stands for the counts,
                 which one call publishes.
         */
-        capture::uhd::Source src{};
+        FloatSource src{};
         std::ignore = src.check({}); // the setup, which a Status value waits for
         const auto isNan = [](const std::optional<double>& held) { return held.has_value() && std::isnan(*held); };
         src._channels             = {0UZ, 1UZ};
@@ -3523,7 +3663,7 @@ int main(int argc, char** argv) {
         /*| frame: no device is opened and no start runs. The block reads what a host reads
                 between its construction and its first start.
         */
-        capture::uhd::Source blk{};
+        FloatSource blk{};
         std::ignore = blk.check({}); // the setup, which a Status value waits for
         for (const char* key : {"transport_depth", "socket_buffer", "current_bandwidth", "link_speed", "gps_time", "gps_servo_state", "gps_servo_health", "gps_servo_tracking", "gps_phase_offset", "time_last_pps", "temp"}) {
             const auto held = heldAs<double>(blk, key);
@@ -3547,8 +3687,8 @@ int main(int argc, char** argv) {
                 adds nothing else. A PublishOrder takes the key of each publish across the
                 start.
         */
-        struct StatedSource : capture::uhd::Source {
-            using capture::uhd::Source::publish;
+        struct StatedSource : FloatSource {
+            using FloatSource::publish;
         };
         const auto threw = [](auto& started) {
             try {
@@ -3592,7 +3732,7 @@ int main(int argc, char** argv) {
         */
         using gr::lifecycle::State;
         expect(fatal(capture::uhd::test::uhdRefusesAddress())) << "UHD's parser refuses the address, so no device is asked for";
-        capture::uhd::Source blk{};
+        FloatSource blk{};
         std::ignore                   = blk.check({}); // the setup, which a Status value waits for
         blk.settings.device_parameter = capture::uhd::test::kUnparsedAddress;
         blk.settings.channels         = std::vector<gr::Size_t>{0U, 1U, 2U};
@@ -3611,7 +3751,7 @@ int main(int argc, char** argv) {
                 holds the record of the stand-in N210 with a WBX, as a start leaves it, and
                 states its readings through its own publishing members.
         */
-        using capture::uhd::Source;
+        using Source = FloatSource;
         const auto listsRssi = [](TruthStandIn& device) {
             capture::uhd::DeviceTruth truth;
             capture::uhd::readTruthInto(device, truth, capture::uhd::Direction::Receive);
@@ -3690,7 +3830,7 @@ int main(int argc, char** argv) {
                 each listing the sensors of a B210 with no GPSDO: what the model fixes and the
                 unit's list cannot say.
         */
-        using capture::uhd::Source;
+        using Source = FloatSource;
         const auto described = [](const capture::uhd::DeviceTruth& truth) { return Source::descriptionFor({.probed = true, .truth = truth, .coverage = {{70.0e6, 6.0e9}}, .rateHz = 2.0e6, .channels = 1UZ}); };
         const auto sensorOf  = [](const std::vector<capture::description::Sensor>& list, std::string_view key) -> const capture::description::Sensor* {
             const auto it = std::ranges::find(list, key, &capture::description::Sensor::key);
@@ -3731,7 +3871,7 @@ int main(int argc, char** argv) {
                 temp, rssi and its lock: a unit that lists every sensor a USRP may state,
                 against the description before any open.
         */
-        using capture::uhd::Source;
+        using Source = FloatSource;
         TruthStandIn device;
         device.mboardSensors.insert(device.mboardSensors.end(), kGpsdoSensors.begin(), kGpsdoSensors.end());
         device.rxSensors = {"temp", "rssi", "lo_locked"};
@@ -3760,7 +3900,7 @@ int main(int argc, char** argv) {
             expect(servo->unit.empty() && servo->type == std::optional{capture::description::SensorType::number} && servo->resolution == std::optional<double>{1.0}) << key << "is a number of resolution 1 with no unit";
             expect(servo->details.contains("field of the servo record") && servo->details.contains(capture::description::kNotStatedNumber)) << key << "says which field of the record it is:" << servo->details;
         }
-        for (const capture::description::Document& stated : {capture::uhd::Source::descriptionFor({}), capture::uhd::Sink::descriptionFor({})}) {
+        for (const capture::description::Document& stated : {FloatSource::descriptionFor({}), capture::uhd::Sink::descriptionFor({})}) {
             const capture::description::Sensor* filter = sensorOf(stated.sensors, "current_bandwidth");
             expect(fatal(filter != nullptr)) << stated.title << "lists the filter reading";
             expect(filter->details == capture::description::kNotStatedNumber) << stated.title << "says what NaN means in it, and that a block never started reads it";
@@ -3776,7 +3916,7 @@ int main(int argc, char** argv) {
                 record of the stand-in N210 with a WBX, which lists no temperature, no GPSDO
                 and no rssi, as a start leaves it, then that of a frontend with no sensor.
         */
-        using capture::uhd::Source;
+        using Source = FloatSource;
         const auto readOf = [](auto& device) {
             capture::uhd::DeviceTruth truth;
             capture::uhd::readTruthInto(device, truth, capture::uhd::Direction::Receive);
@@ -3886,7 +4026,7 @@ int main(int argc, char** argv) {
 
     cases("controls.uhd-the-check-refuses-what-the-unit-does-not-take", [] {
         // Before an open the check tests only what no unit takes; after one, the unit's domain.
-        capture::uhd::Source src{};
+        FloatSource src{};
         expect(!src.set(gr::property_map{{"frequency_correction", 2000.0}}).has_value()) << "a correction past 1000 ppm";
         expect(!src.set(gr::property_map{{"bandwidth", std::vector<double>{-1.0}}}).has_value()) << "a negative width";
         expect(!src.set(gr::property_map{{"channels", std::vector<gr::Size_t>{0U, 1U, 2U}}}).has_value()) << "three channels";
@@ -3911,7 +4051,7 @@ int main(int argc, char** argv) {
 
     cases("controls.uhd-a-per-channel-list-holds-one-entry-per-channel", [] {
         // The check holds every per-channel list to the channel list of the batch.
-        capture::uhd::Source src{};
+        FloatSource src{};
         expect(keyRefused(src.set(gr::property_map{{"channels", std::vector<gr::Size_t>{0U, 1U}}, {"frequency", std::vector<double>{100.0e6, 101.0e6}}, {"gains", std::vector<double>{10.0, 20.0}}}), "gain_mode"))
             << "two channels beside one automatic gain mode are refused";
         expect(fatal(src.set(channelDefaults(2UZ, {{"channels", std::vector<gr::Size_t>{0U, 1U}}, {"frequency", std::vector<double>{100.0e6, 101.0e6}}, {"gains", std::vector<double>{10.0, 20.0}}})).has_value()))
@@ -3970,7 +4110,7 @@ int main(int argc, char** argv) {
         expect(!capture::uhd::gainsHeldBy(device, Direction::Receive, both, b2xx, {}).has_value()) << "a read that throws reads nothing";
 
         // A block with no device keeps the bounded values it wrote.
-        capture::uhd::Source source{};
+        FloatSource source{};
         source._openTruth = b2xx;
         markUp(source);
         expect(!source.gainsHeldLocked({}).has_value()) << "no device, no reading";
@@ -4024,7 +4164,7 @@ int main(int argc, char** argv) {
 
     cases("controls.uhd-a-stop-keeps-the-unit-read-until-the-device-changes", [] {
         // A source that ran on a unit with one channel, one connector and one element is stopped.
-        capture::uhd::Source src{};
+        FloatSource src{};
         expect(fatal(src.check({}).has_value()));
         capture::uhd::DeviceTruth one;
         one.model        = "N210r4";
@@ -4055,7 +4195,7 @@ int main(int argc, char** argv) {
             << "the check reads no unit at once: the next unit's connector, element, channel and reference pass until its open";
         expect(capture::test::descriptionOf(src) == read) << "the text stays until a start, since the hook publishes nothing";
         src.forgetOtherUnit(); // as start() does at its entry
-        expect(capture::test::descriptionOf(src) == capture::uhd::Source::closedRadio()) << "where it goes back to no unit";
+        expect(capture::test::descriptionOf(src) == FloatSource::closedRadio()) << "where it goes back to no unit";
         expect(fatal(src.set(gr::property_map{{"device_parameter", std::string{}}}).has_value()));
         expect(src.check(gr::property_map{{"gain_elements", gr::property_map{{"PGA0", 10.0}}}}).has_value()) << "and the unit forgotten stays forgotten under the first device_parameter";
     });
@@ -4069,7 +4209,7 @@ int main(int argc, char** argv) {
         const std::vector<std::pair<double, double>> coverage{{49.0e6, 6001.0e6}};
         const double                                 heldHz = coverage.front().second - kRate / 8.0;
 
-        capture::uhd::Source src{};
+        FloatSource src{};
         markUp(src);
         src._current.open(); // as the open does
         src._freqRanges        = coverage;
@@ -4101,7 +4241,7 @@ int main(int argc, char** argv) {
         constexpr double kOffset = 500.0e3;
         constexpr double kPast   = 1.5 * capture::kReadingToleranceHz;
 
-        capture::uhd::Source src{};
+        FloatSource src{};
         std::ignore = src.check({}); // the setup, which a Status value waits for
         expect(fatal(src.set(gr::property_map{{"sample_rate", kRate}, {"frequency", std::vector<double>{kTune}}, {"lo_offset", std::vector<double>{kOffset}}}).has_value()));
         src._current.open(); // as the open does
@@ -4137,7 +4277,7 @@ int main(int argc, char** argv) {
     cases("controls.uhd-a-refused-gain-mode-leaves-the-surface-mode", [] {
         // A frontend without an AGC: the hook's write of the mode on is refused before any device
         // call, with a placeholder handle standing for the device.
-        capture::uhd::Source src{};
+        FloatSource src{};
         markUp(src);
         src._agcSupported = false;
         const auto refused = capture::uhd::test::withPlaceholderHandle(src, [&src] { return src.set(gr::property_map{{"gain_mode", std::vector<bool>{true}}}); });
@@ -4148,7 +4288,7 @@ int main(int argc, char** argv) {
 
     cases("controls.uhd-out2-states-the-second-channels-frequency", [] {
         constexpr double kRate = 1.0e6;
-        RunningSource                   src{};
+        RunningSource<CF32> src{};
         gr::PortIn<std::complex<float>> first;
         gr::PortIn<std::complex<float>> second;
         expect(fatal(src.out.connect(first).has_value() && src.out2.connect(second).has_value()));
@@ -4158,7 +4298,7 @@ int main(int argc, char** argv) {
         src._secondFrequencyInForceHz.store(101.0e6);
         src._channels = {0UZ, 1UZ};
         src._outputState.rateTagOwed.store(true);
-        const auto stream = std::make_shared<TwoChannelStream>(src, 2UZ, kRate);
+        const auto stream = std::make_shared<TwoChannelStream<CF32>>(src, 2UZ, kRate);
         src._stream       = stream;
         src.markState(gr::lifecycle::State::RUNNING);
         src._consumer.clearStop();
@@ -4184,7 +4324,7 @@ int main(int argc, char** argv) {
 
     cases("controls.uhd-an-unstarted-source-states-the-ladder-of-its-staged-format", [] {
         using capture::uhd::DeviceTruth;
-        using capture::uhd::Source;
+        using Source = FloatSource;
         // A programmable clock on a USB 2 link, whose ceiling differs between the formats.
         DeviceTruth usb2;
         usb2.mclkMinHz      = 220.0e3;
@@ -4241,14 +4381,14 @@ int main(int argc, char** argv) {
         // device whichever check stops it.
         expect(fatal(capture::uhd::test::uhdRefusesAddress())) << "UHD's parser refuses the address, so no device is asked for";
         using gr::lifecycle::State;
-        capture::uhd::Source three{};
+        FloatSource three{};
         three.settings.device_parameter = capture::uhd::test::kUnparsedAddress;
         three.settings.channels         = std::vector<gr::Size_t>{0U, 1U, 2U};
         std::ignore            = three.changeStateTo(State::INITIALISED);
         std::expected<void, gr::Error> threeStart;
         std::ignore = stderrOf([&] { threeStart = three.changeStateTo(State::RUNNING); });
         expect(fatal(!threeStart.has_value())) << "the start fails";
-        capture::uhd::Source one{};
+        FloatSource one{};
         one.settings.device_parameter = capture::uhd::test::kUnparsedAddress;
         std::ignore          = one.changeStateTo(State::INITIALISED);
         std::expected<void, gr::Error> oneStart;
@@ -4262,8 +4402,8 @@ int main(int argc, char** argv) {
         b210.mclkMinHz      = 220'000.0;
         b210.mclkMaxHz      = 61'440'000.0;
         b210.mclkContinuous = true;
-        const auto one      = capture::uhd::Source::sampleRatesFor(b210, "sc16", 1UZ);
-        const auto two      = capture::uhd::Source::sampleRatesFor(b210, "sc16", 2UZ);
+        const auto one      = FloatSource::sampleRatesFor(b210, "sc16", 1UZ);
+        const auto two      = FloatSource::sampleRatesFor(b210, "sc16", 2UZ);
         expect(one.back() == 61.44e6) << "one channel reaches the converter's top clock";
         expect(two.back() == 30.72e6) << "two channels reach half of it";
         expect(two == std::vector<double>(one.begin(), one.end() - 2)) << "the two-channel ladder is the one-channel ladder up to that top";
@@ -4273,8 +4413,8 @@ int main(int argc, char** argv) {
         // A link UHD states is shared between the channels.
         capture::uhd::DeviceTruth usb2 = b210;
         usb2.linkBytesPerS             = 53.248e6;
-        expect(capture::uhd::Source::sampleRatesFor(usb2, "sc16", 1UZ).back() == 13.312e6) << "one channel takes the whole link";
-        expect(capture::uhd::Source::sampleRatesFor(usb2, "sc16", 2UZ).back() == 6.656e6) << "two channels take half each";
+        expect(FloatSource::sampleRatesFor(usb2, "sc16", 1UZ).back() == 13.312e6) << "one channel takes the whole link";
+        expect(FloatSource::sampleRatesFor(usb2, "sc16", 2UZ).back() == 6.656e6) << "two channels take half each";
 
         // A fixed clock keeps its ladder, and the link alone is shared.
         capture::uhd::DeviceTruth fixed;
@@ -4291,7 +4431,7 @@ int main(int argc, char** argv) {
     });
 
     cases("controls.uhd-a-two-channel-start-is-timed", [] {
-        using capture::uhd::Source;
+        using Source = FloatSource;
         const auto settled = Source::alignedStartTime(std::nullopt, ::uhd::time_spec_t(5.25));
         expect(std::abs(settled.get_real_secs() - (5.25 + Source::kAlignedStartLeadS)) < 1e-9) << "a settled clock starts the lead past now";
         const auto latched = Source::alignedStartTime(1'791'834'694LL, ::uhd::time_spec_t(12.0));
@@ -4300,7 +4440,6 @@ int main(int argc, char** argv) {
     });
 
     cases("controls.uhd-each-channel-takes-its-own-antenna", [] {
-        using capture::uhd::Source;
         using Names = std::vector<std::string>;
         expect(capture::uhd::antennaPerChannel(Names{"TX/RX", "RX2"}, 2UZ) == Names{"TX/RX", "RX2"}) << "each listed channel takes the name at its place";
         expect(capture::uhd::antennaPerChannel(Names{"RX2"}, 2UZ) == Names{"RX2", "RX2"}) << "one name applies to both";
@@ -4308,7 +4447,7 @@ int main(int argc, char** argv) {
         expect(capture::uhd::antennaPerChannel(Names{"", "RX2"}, 2UZ) == Names{"", "RX2"}) << "an empty name leaves its channel alone";
 
         // The applier refuses a name the unit does not offer on any channel.
-        RunningSource src{};
+        RunningSource<CF32> src{};
         src._channels          = {0UZ, 1UZ};
         src._openTruth.antennas = Names{"TX/RX", "RX2"};
         std::lock_guard lock(src._ctrlMutex);
@@ -4335,59 +4474,109 @@ int main(int argc, char** argv) {
         expect(past.subdev.empty()) << "a channel past the spec names no pair";
     });
 
+    cases("controls.uhd-the-streamer-hands-over-the-samples-of-the-form", [] {
+        for (const std::string wire : {"sc16", "sc8"}) {
+            const auto floats = capture::uhd::Source<CF32>::streamArgsFor(wire, {0UZ, 1UZ});
+            const auto codes  = capture::uhd::Source<CI16>::streamArgsFor(wire, {0UZ, 1UZ});
+            expect(floats.cpu_format == "fc32") << "the float form asks libuhd for float host samples";
+            expect(codes.cpu_format == "sc16") << "and the 16-bit form for 16-bit ones";
+            expect(floats.otw_format == wire && codes.otw_format == wire) << "over the wire format set";
+            expect(floats.channels == std::vector<std::size_t>{0UZ, 1UZ} && codes.channels == floats.channels) << "from the channels listed";
+            expect(::uhd::convert::get_bytes_per_item(floats.cpu_format) == sizeof(CF32) && ::uhd::convert::get_bytes_per_item(codes.cpu_format) == sizeof(CI16)) << "each as wide as the samples of its port";
+        }
+    });
+
+    cases("controls.uhd-an-sc8-wire-reads-at-the-level-of-sc16", [] {
+        // Two samples in one word of the sc8 wire: 127 and -128, then 1 and -1. The streamer of
+        // a B2xx has the scalar 256/32767, that of the USRP1 1/127.
+        const std::vector<CI16> level{{127 * 256, -128 * 256}, {256, -256}};
+        auto item32 = converted<CI16>("sc8_item32_le", std::vector<std::uint32_t>{0x7F80'01FFU}, 2UZ, 256.0 / 32767.0);
+        capture::uhd::shiftLeft(item32, capture::uhd::hostShiftFor("B-Series Device", "sc8"));
+        expect(item32 == level) << "libuhd's converter gives the level of the sc16 wire";
+        auto usrp1 = converted<CI16>("sc8_item16_usrp1", std::vector<std::uint16_t>{0x807FU, 0xFF01U}, 2UZ, 1.0 / 127.0);
+        expect(usrp1 == std::vector<CI16>{{127, -128}, {1, -1}}) << "the USRP1's copies the 8-bit parts";
+        capture::uhd::shiftLeft(usrp1, capture::uhd::hostShiftFor("USRP1 Device", "sc8"));
+        expect(usrp1 == level) << "and the shift puts them at the same level";
+        expect(capture::uhd::hostShiftFor("USRP1 Device", "sc16") == 0 && capture::uhd::hostShiftFor("B-Series Device", "sc16") == 0) << "sc16 needs none";
+
+        // The receive shifts both channels where the streamer in force needs it.
+        constexpr double kRate = 1.0e6;
+        RunningSource<CI16> src{};
+        gr::PortIn<CI16>    first;
+        gr::PortIn<CI16>    second;
+        expect(fatal(src.out.connect(first).has_value() && src.out2.connect(second).has_value()));
+        src.settings.sample_rate = kRate;
+        src._rateInForceHz.store(kRate);
+        src._channels     = {0UZ, 1UZ};
+        src._hostShift    = capture::uhd::hostShiftFor("USRP1 Device", "sc8");
+        const auto stream = std::make_shared<TwoChannelStream<CI16>>(src, 2UZ, kRate);
+        src._stream       = stream;
+        src.markState(gr::lifecycle::State::RUNNING);
+        src._consumer.clearStop();
+        src.consumerLoop();
+        src.markState(gr::lifecycle::State::STOPPED);
+        src._stream.reset();
+        const PortTake a = takeFrom(first, CI16{256, 0});
+        const PortTake b = takeFrom(second, CI16{512, 0});
+        expect(a.samples == stream->handedOver && a.samples > 0UZ && a.allEqual) << "out at the level of the sc16 wire";
+        expect(b.samples == stream->handedOver && b.allEqual) << "and out2";
+    });
+
     cases("controls.uhd-two-channels-reach-both-ports", [] {
-        constexpr double      kRate     = 1.0e6;
-        constexpr std::size_t kReceives = 12UZ;
-        {
-            RunningSource                   src{};
-            gr::PortIn<std::complex<float>> first;
-            gr::PortIn<std::complex<float>> second;
-            expect(fatal(src.out.connect(first).has_value() && src.out2.connect(second).has_value())) << "both ports reach a reader";
-            src.settings.sample_rate = kRate;
-            src._rateInForceHz.store(kRate);
-            src.settings.time_tag_interval = 0.0f;
-            src._channels    = {0UZ, 1UZ};
-            src._outputState.rateTagOwed.store(true);
-            // As many receives as half the smaller edge holds, so neither reader has to take any.
-            const std::size_t edge   = std::min(src.out.streamWriter().buffer().size(), src.out2.streamWriter().buffer().size());
-            const std::size_t count  = std::min(kReceives, edge / 2UZ / 1000UZ);
-            expect(fatal(count >= 2UZ)) << "the edges hold two receives";
-            const auto        stream = std::make_shared<TwoChannelStream>(src, count, kRate);
-            src._stream       = stream;
-            src.markState(gr::lifecycle::State::RUNNING);
-            src._consumer.clearStop();
-            src.consumerLoop();
-            src.markState(gr::lifecycle::State::STOPPED);
-            src._stream.reset();
-            expect(stream->notTwoBuffs == 0UZ) << "every receive handed the stream two buffers";
-            const PortTake a = takeFrom(first, {1.0f, 0.0f});
-            const PortTake b = takeFrom(second, {2.0f, 0.0f});
-            expect(a.samples == stream->handedOver && b.samples == stream->handedOver) << "both ports carry every sample received: " << a.samples << " and " << b.samples << " of " << stream->handedOver;
-            expect(a.allEqual && b.allEqual) << "out carries the first channel and out2 the second";
-            expect(fatal(!a.tags.empty())) << "the ports carry tags";
-            expect(std::ranges::equal(a.tags, b.tags)) << "at the same samples, with the same keys";
-            expect(a.tags.front().first == 0UZ && a.tags.front().second.contains(std::string(gr::tag::SAMPLE_RATE.key()) + ";")) << "the rate on the first sample of each";
-            expect(std::ranges::count_if(a.tags, [](const auto& t) { return t.second.contains(std::string(gr::tag::TRIGGER_TIME.key()) + ";"); }) == static_cast<std::ptrdiff_t>(count)) << "and a timing tag on every block";
-        }
-        {
-            // With out2 unconnected the second channel is received and dropped.
-            RunningSource                   src{};
-            gr::PortIn<std::complex<float>> first;
-            expect(fatal(src.out.connect(first).has_value()));
-            src.settings.sample_rate   = kRate;
-            src._rateInForceHz.store(kRate);
-            src._channels     = {0UZ, 1UZ};
-            const auto stream = std::make_shared<TwoChannelStream>(src, std::min(kReceives, src.out.streamWriter().buffer().size() / 2UZ / 1000UZ), kRate);
-            src._stream       = stream;
-            src.markState(gr::lifecycle::State::RUNNING);
-            src._consumer.clearStop();
-            src.consumerLoop();
-            src.markState(gr::lifecycle::State::STOPPED);
-            src._stream.reset();
-            expect(stream->notTwoBuffs == 0UZ) << "the stream still receives two channels";
-            const PortTake a = takeFrom(first, {1.0f, 0.0f});
-            expect(a.samples == stream->handedOver && a.allEqual) << "and out carries the first in full";
-        }
+        inBothForms([]<typename T> {
+            constexpr double      kRate     = 1.0e6;
+            constexpr std::size_t kReceives = 12UZ;
+            {
+                RunningSource<T> src{};
+                gr::PortIn<T> first;
+                gr::PortIn<T> second;
+                expect(fatal(src.out.connect(first).has_value() && src.out2.connect(second).has_value())) << "both ports reach a reader";
+                src.settings.sample_rate = kRate;
+                src._rateInForceHz.store(kRate);
+                src.settings.time_tag_interval = 0.0f;
+                src._channels    = {0UZ, 1UZ};
+                src._outputState.rateTagOwed.store(true);
+                // As many receives as half the smaller edge holds, so neither reader has to take any.
+                const std::size_t edge   = std::min(src.out.streamWriter().buffer().size(), src.out2.streamWriter().buffer().size());
+                const std::size_t count  = std::min(kReceives, edge / 2UZ / 1000UZ);
+                expect(fatal(count >= 2UZ)) << "the edges hold two receives";
+                const auto        stream = std::make_shared<TwoChannelStream<T>>(src, count, kRate);
+                src._stream       = stream;
+                src.markState(gr::lifecycle::State::RUNNING);
+                src._consumer.clearStop();
+                src.consumerLoop();
+                src.markState(gr::lifecycle::State::STOPPED);
+                src._stream.reset();
+                expect(stream->notTwoBuffs == 0UZ) << "every receive handed the stream two buffers";
+                const PortTake a = takeFrom(first, T{1, 0});
+                const PortTake b = takeFrom(second, T{2, 0});
+                expect(a.samples == stream->handedOver && b.samples == stream->handedOver) << "both ports carry every sample received: " << a.samples << " and " << b.samples << " of " << stream->handedOver;
+                expect(a.allEqual && b.allEqual) << "out carries the first channel and out2 the second";
+                expect(fatal(!a.tags.empty())) << "the ports carry tags";
+                expect(std::ranges::equal(a.tags, b.tags)) << "at the same samples, with the same keys";
+                expect(a.tags.front().first == 0UZ && a.tags.front().second.contains(std::string(gr::tag::SAMPLE_RATE.key()) + ";")) << "the rate on the first sample of each";
+                expect(std::ranges::count_if(a.tags, [](const auto& t) { return t.second.contains(std::string(gr::tag::TRIGGER_TIME.key()) + ";"); }) == static_cast<std::ptrdiff_t>(count)) << "and a timing tag on every block";
+            }
+            {
+                // With out2 unconnected the second channel is received and dropped.
+                RunningSource<T> src{};
+                gr::PortIn<T> first;
+                expect(fatal(src.out.connect(first).has_value()));
+                src.settings.sample_rate   = kRate;
+                src._rateInForceHz.store(kRate);
+                src._channels     = {0UZ, 1UZ};
+                const auto stream = std::make_shared<TwoChannelStream<T>>(src, std::min(kReceives, src.out.streamWriter().buffer().size() / 2UZ / 1000UZ), kRate);
+                src._stream       = stream;
+                src.markState(gr::lifecycle::State::RUNNING);
+                src._consumer.clearStop();
+                src.consumerLoop();
+                src.markState(gr::lifecycle::State::STOPPED);
+                src._stream.reset();
+                expect(stream->notTwoBuffs == 0UZ) << "the stream still receives two channels";
+                const PortTake a = takeFrom(first, T{1, 0});
+                expect(a.samples == stream->handedOver && a.allEqual) << "and out carries the first in full";
+            }
+        });
     });
 
     return cases.report();

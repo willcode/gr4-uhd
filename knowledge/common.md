@@ -87,7 +87,13 @@ released, because the edge takes the samples at the release; a reader woken earl
 find nothing. The appliers write the device under one control mutex.
 
 **io**
-Settings in and CF32 out. The first block of every stream carries the rate and the frequency
+Settings in and samples out: CF32, full scale 1.0. A source that is a template on
+`capture::SourceSample` also comes in complex 16-bit, full scale 32768.
+`common/Source.hpp` makes complex 16-bit an arithmetic sample to the core, through
+`gr::is_arithmetic_sample`: an edge nobody sized then holds 65536 samples as a float edge does,
+where the core's rule for other types gives 1024. A program holds one such specialization, so a
+second library writing its own for the type collides with this one.
+The first block of every stream carries the rate and the frequency
 in force as `gr:sample_rate` and `gr:frequency` tags. A periodic timing tag goes out, and a
 `gr:rx_overflow` marker on every discontinuity.
 `describeControls()` states the control surface, the domain of each value on the unit in

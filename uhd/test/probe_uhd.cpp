@@ -60,7 +60,7 @@ int rates() {
 /*| contract: the rate span the block offers, and what a start of the block at each low rate answers. */
 int blockRate() {
     capture::uhd::DeviceTruth truth;
-    if (!capture::uhd::Source::probeTruth(args(), 2.0e6, truth)) {
+    if (!capture::uhd::Source<std::complex<float>>::probeTruth(args(), 2.0e6, truth)) {
         std::printf("block-rate: the probe failed\n");
         return 1;
     }
@@ -71,7 +71,7 @@ int blockRate() {
                     truth.mclkMaxHz, capture::uhd::kMaxDecimation);
     }
     for (const double r : {20e3, 50e3, 100e3}) {
-        const auto       block = std::make_unique<capture::uhd::Source>();
+        const auto       block = std::make_unique<capture::uhd::Source<std::complex<float>>>();
         gr::property_map settings{{"device_parameter", args()}, {"sample_rate", r}, {"frequency", std::vector<double>{100.0e6}}, {"input", std::vector<std::string>{"RX2"}}};
         std::ignore        = block->set(settings);
         std::ignore        = block->changeStateTo(gr::lifecycle::State::INITIALISED);
